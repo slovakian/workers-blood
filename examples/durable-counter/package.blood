@@ -1,0 +1,11 @@
+Package {
+    name: "example_durable_counter"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "worker" }
+        Dep { name: "worker_sys" }
+        Dep { name: "worker_wasm", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["wb_*"] }
+}

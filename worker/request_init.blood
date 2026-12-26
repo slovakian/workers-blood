@@ -1,0 +1,114 @@
+/// Outbound `RequestInit` and Cloudflare `CfProperties` fetch options
+/// ported from `workers-rs/worker/src/request_init.rs`.
+namespace worker
+
+/// Redirect handling policy for outbound `Fetch`.
+@derive(Copy, Eq, Show)
+pub enum RequestRedirect {
+    Follow
+    Error
+    Manual
+}
+
+/// Returns the Fetch API wire spelling for `r`.
+pub fn RequestRedirect.as_str(r: RequestRedirect) -> str {
+    match r {
+        .Follow => "follow"
+        .Error => "error"
+        .Manual => "manual"
+    }
+}
+
+/// Fetch cache mode.
+@derive(Copy, Eq, Show)
+pub enum CacheMode {
+    Default
+    NoStore
+    Reload
+    NoCache
+    ForceCache
+    OnlyIfCached
+}
+
+/// Cloudflare Auto Minify configuration for outbound requests.
+@derive(std.Json, Copy, Eq, Show)
+pub struct MinifyConfig {
+    pub js: bool = false
+    pub html: bool = false
+    pub css: bool = false
+}
+
+/// Cloudflare Polish image optimization mode.
+@derive(Copy, Eq, Show)
+pub enum PolishConfig {
+    Off
+    Lossy
+    Lossless
+}
+
+/// Cloudflare-specific outbound `request.cf` fetch options.
+@derive(std.Json, Eq, Show)
+pub struct CfProperties {
+    pub apps: bool = false
+    pub cache_everything: bool = false
+    pub cache_key: str = ""
+    pub cache_ttl: i32 = 0
+    pub has_cache_ttl: bool = false
+    pub mirage: bool = false
+    pub polish: str = ""
+    pub resolve_override: str = ""
+    pub scrape_shield: bool = true
+    pub minify: MinifyConfig = MinifyConfig {}
+}
+
+/// Configuration used to construct an outbound `Request` via `Request.new_with_init`.
+@derive(Eq, Show)
+pub struct RequestInit {
+    pub body: Option<Vec<u8>> = .None
+    pub headers: Headers = Headers.new()
+    pub cf: Option<CfProperties> = .None
+    pub method: Method = .Get
+    pub redirect: RequestRedirect = .Follow
+    pub cache: CacheMode = .Default
+}
+
+/// Creates a default `GET` `RequestInit`.
+pub fn RequestInit.new() -> RequestInit {
+    RequestInit {}
+}
+
+/// Sets the HTTP method on `init`.
+pub fn RequestInit.with_method(move init: RequestInit, method: Method) -> RequestInit {
+    init.method = method
+    init
+}
+
+/// Sets the headers on `init`.
+pub fn RequestInit.with_headers(move init: RequestInit, move headers: Headers) -> RequestInit {
+    init.headers = move headers
+    init
+}
+
+/// Sets a raw byte body on `init`.
+pub fn RequestInit.with_body(move init: RequestInit, move body: Vec<u8>) -> RequestInit {
+    init.body = .Some(body)
+    init
+}
+
+/// Sets a UTF-8 string body on `init`.
+pub fn RequestInit.with_text_body(move init: RequestInit, body: str) -> RequestInit {
+    init.body = .Some(std.bytes.of_str(body))
+    init
+}
+
+/// Sets the redirect policy on `init`.
+pub fn RequestInit.with_redirect(move init: RequestInit, redirect: RequestRedirect) -> RequestInit {
+    init.redirect = redirect
+    init
+}
+
+/// Sets Cloudflare `cf` properties on `init`.
+pub fn RequestInit.with_cf(move init: RequestInit, move cf: CfProperties) -> RequestInit {
+    init.cf = .Some(cf)
+    init
+}

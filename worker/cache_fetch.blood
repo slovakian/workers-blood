@@ -1,0 +1,163 @@
+/// Workers `Cache` API, outbound `Fetch`, Service/Assets `Fetcher`, and `DynamicDispatcher`
+/// ported from `workers-rs/worker/src/{cache,global,fetcher,dynamic_dispatch}.rs`.
+namespace worker
+
+// ── Cache API ───────────────────────────────────────────────────────────────
+
+/// Outcome of `Cache.delete`.
+@derive(Copy, Eq, Show)
+pub enum CacheDeletionOutcome {
+    Success
+    ResponseNotFound
+}
+
+/// Handle to Cloudflare Workers `caches.default` or a named `Cache`.
+@derive(Eq, Show)
+pub struct Cache {
+    priv name: str
+}
+
+/// Opens the default edge cache (`caches.default`).
+pub fn Cache.default() -> Cache {
+    Cache { name: "default" }
+}
+
+/// Opens a named edge cache (`caches.open(name)`).
+pub fn Cache.open(name: str) -> Cache {
+    Cache { name: name.clone() }
+}
+
+/// Looks up a cached `Response` by URL key string.
+pub fn Cache.get(c: Cache, key: str, ignore_method: bool = false) -> Option<Response> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireCacheReq, worker_sys.WireCacheGetResp>(
+        worker_sys.OP_CACHE_GET,
+        worker_sys.WireCacheReq { cache_name: c.name.clone(), key: key.clone(), ignore_method },
+    )?
+    if !resp.found { return .None }
+    .Some(Response.from_wire(resp.response)?)
+}
+
+/// Inserts `response` into `c` under `key`.
+pub fn Cache.put(c: Cache, key: str, response: Response) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireCacheReq, worker_sys.WireAck>(
+        worker_sys.OP_CACHE_PUT,
+        worker_sys.WireCacheReq {
+            cache_name: c.name.clone()
+            key: key.clone()
+            response: response.to_wire()
+            has_response: true
+        },
+    )?
+}
+
+/// Removes `key` from `c`.
+pub fn Cache.delete(c: Cache, key: str, ignore_method: bool = false) -> CacheDeletionOutcome needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireCacheReq, worker_sys.WireBool>(
+        worker_sys.OP_CACHE_DELETE,
+        worker_sys.WireCacheReq { cache_name: c.name.clone(), key: key.clone(), ignore_method },
+    )?
+    if resp.value { .Success } else { .ResponseNotFound }
+}
+
+// ── Global Outbound Fetch ───────────────────────────────────────────────────
+
+/// Outbound HTTP subrequest builder (`Fetch.url(...)` or `Fetch.request(...)`).
+@derive(Eq, Show)
+pub struct Fetch {
+    priv req: Request
+}
+
+/// Creates a `GET` outbound `Fetch` targeting `url`.
+pub fn Fetch.url(url: str) -> Fetch fails { Error } {
+    Fetch { req: Request.new(url, .Get)? }
+}
+
+/// Creates an outbound `Fetch` from a configured `Request`.
+pub fn Fetch.request(move req: Request) -> Fetch {
+    Fetch { req }
+}
+
+/// Executes the outbound `Fetch` subrequest.
+pub fn Fetch.send(f: Fetch) -> Response needs { worker_sys.Host } fails { Error } {
+    if f.req.signal().aborted() {
+        fail Error.JsError { message: f.req.signal().reason() ?? "AbortError" }
+    }
+    let wire = host_call<worker_sys.WireFetchReq, worker_sys.WireFetchResp>(
+        worker_sys.OP_FETCH,
+        f.req.to_wire("", ""),
+    )?
+    Response.from_wire(wire)?
+}
+
+/// Executes the outbound `Fetch` subrequest guarded by `signal`.
+pub fn Fetch.send_with_signal(f: Fetch, signal: AbortSignal) -> Response needs { worker_sys.Host } fails { Error } {
+    if signal.aborted() {
+        fail Error.JsError { message: signal.reason() ?? "AbortError" }
+    }
+    f.send()?
+}
+
+// ── Service Bindings & Assets (`Fetcher`) ───────────────────────────────────
+
+/// Handle to a Service Binding, Static Assets binding, or Workers for Platforms user Worker.
+@derive(Eq, Show)
+pub struct Fetcher {
+    priv binding: str
+    priv worker_name: str = ""
+    priv is_dispatch: bool = false
+}
+
+/// Creates a `Fetcher` handle for service/assets binding `binding`.
+pub fn Fetcher.new(binding: str) -> Fetcher {
+    Fetcher { binding: binding.clone() }
+}
+
+/// Sends a `GET` request (or `init` options) to this Service/Assets binding.
+pub fn Fetcher.fetch(f: Fetcher, url: str, move init: Option<RequestInit> = .None) -> Response needs { worker_sys.Host } fails { Error } {
+    let req = match init {
+        .Some(opts) => Request.new_with_init(url, move opts)?
+        .None => Request.new(url, .Get)?
+    }
+    f.fetch_request(req)?
+}
+
+/// Sends an HTTP `Request` to this Service/Assets/Dynamic-Dispatch binding.
+pub fn Fetcher.fetch_request(f: Fetcher, req: Request) -> Response needs { worker_sys.Host } fails { Error } {
+    let op = if f.is_dispatch { worker_sys.OP_DYNAMIC_DISPATCH_FETCH } else { worker_sys.OP_FETCHER_FETCH }
+    let wire = host_call<worker_sys.WireFetchReq, worker_sys.WireFetchResp>(
+        op,
+        req.to_wire(f.binding, f.worker_name),
+    )?
+    Response.from_wire(wire)?
+}
+
+/// Invokes a Workers RPC method on this Service Binding and decodes the JSON result.
+pub fn Fetcher.rpc_call<Res: std.Json>(f: Fetcher, method: str, args_json: str) -> Res needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireRpcReq, worker_sys.WireRpcResp>(
+        worker_sys.OP_FETCHER_RPC,
+        worker_sys.WireRpcReq {
+            binding: f.binding.clone()
+            method: method.clone()
+            args_json: args_json.clone()
+        },
+    )?
+    std.json.decode<Res>(resp.result_json) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode RPC response for `${method}`" }
+    }
+}
+
+/// Handle to a Workers for Platforms dispatch namespace binding.
+@derive(Eq, Show)
+pub struct DynamicDispatcher {
+    priv binding: str
+}
+
+/// Creates a `DynamicDispatcher` for `binding`.
+pub fn DynamicDispatcher.new(binding: str) -> DynamicDispatcher {
+    DynamicDispatcher { binding: binding.clone() }
+}
+
+/// Resolves a user Worker `name` inside this dispatch namespace into a callable `Fetcher`.
+pub fn DynamicDispatcher.get(d: DynamicDispatcher, name: str) -> Fetcher {
+    Fetcher { binding: d.binding.clone(), worker_name: name.clone(), is_dispatch: true }
+}

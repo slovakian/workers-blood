@@ -1,0 +1,34 @@
+/// Workers KV example ported from `workers-rs/examples/kv`.
+namespace example_kv
+
+@derive(std.Json, Eq, Show)
+priv struct KvListView {
+    keys: Vec<str>
+    list_complete: bool
+}
+
+priv fn handle_fetch(move req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Response needs { worker_sys.Host } fails { worker.Error } {
+    let kv = env.kv("EXAMPLE")?
+    if req.method() == .Put {
+        let key = req.path()[1u64..req.path().len()].clone()
+        let val = req.text()?
+        kv.put(key, val).execute()?
+        return worker.Response.ok("stored")?
+    }
+    if req.path() != "/" {
+        let key = req.path()[1u64..req.path().len()].clone()
+        return match kv.get(key).text()? {
+            .Some(v) => worker.Response.ok(v)?
+            .None => worker.Response.error("Not Found", 404u16)?
+        }
+    }
+    let listed = kv.list().limit(100u64).execute()?
+    let names: Vec<str> = []
+    for k in listed.keys { names.push(k.name.clone()) }
+    worker.Response.from_json<KvListView>(KvListView { keys: names, list_complete: listed.list_complete })?
+}
+
+@export("wb_fetch")
+pub fn wb_fetch(raw_req: [u8]) -> i32 needs { worker_wasm.WasmBridge } {
+    provide { worker_wasm.Host } { worker_wasm.run_export(raw_req) { json => worker.dispatch_fetch(json, true, { move req, env, ctx => try handle_fetch(move req, env, ctx) }) } }
+}

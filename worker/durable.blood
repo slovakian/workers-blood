@@ -1,0 +1,459 @@
+/// Durable Objects (`ObjectNamespace`, `ObjectId`, `Stub`, `DurableState`, `Storage`,
+/// `SqlStorage`, alarms, and hibernatable WebSockets) ported from `workers-rs/worker/src/{durable,sql}.rs`.
+namespace worker
+
+/// JavaScript IEEE-754 safe integer bound (`±(2^53 - 1)`) enforced by DO SQLite bindings.
+pub const MAX_SAFE_SQL_INT: i64 = 9007199254740991
+pub const MIN_SAFE_SQL_INT: i64 = -9007199254740991
+
+/// Handle to a Durable Object namespace binding (`env.durable_object("MY_DO")`).
+@derive(Eq, Show)
+pub struct ObjectNamespace {
+    priv binding: str
+}
+
+/// Creates an `ObjectNamespace` handle for `binding`.
+pub fn ObjectNamespace.new(binding: str) -> ObjectNamespace {
+    ObjectNamespace { binding: binding.clone() }
+}
+
+/// Unique Durable Object identifier within a namespace.
+@derive(Eq, Show)
+pub struct ObjectId {
+    priv binding: str
+    priv id_hex: str
+    priv obj_name: Option<str> = .None
+}
+
+/// Returns the 64-hex Durable Object ID string.
+pub fn ObjectId.to_string(id: ObjectId) -> str { id.id_hex.clone() }
+
+/// Returns the name used to construct `id` via `id_from_name`, if any.
+pub fn ObjectId.name(id: ObjectId) -> Option<str> { id.obj_name.clone() }
+
+/// Handle for sending requests to a specific Durable Object instance.
+@derive(Eq, Show)
+pub struct Stub {
+    priv binding: str
+    priv id_hex: str
+    priv location_hint: str = ""
+}
+
+/// Derives a deterministic `ObjectId` from `name`.
+pub fn ObjectNamespace.id_from_name(ns: ObjectNamespace, name: str) -> ObjectId needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireDoIdReq, worker_sys.WireDoIdResp>(
+        worker_sys.OP_DO_ID_FROM_NAME,
+        worker_sys.WireDoIdReq { binding: ns.binding.clone(), value: name.clone() },
+    )?
+    ObjectId {
+        binding: ns.binding.clone()
+        id_hex: w.id
+        obj_name: if w.has_name { .Some(w.name) } else { .None }
+    }
+}
+
+/// Parses an existing hex `ObjectId` string.
+pub fn ObjectNamespace.id_from_string(ns: ObjectNamespace, id: str) -> ObjectId needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireDoIdReq, worker_sys.WireDoIdResp>(
+        worker_sys.OP_DO_ID_FROM_STRING,
+        worker_sys.WireDoIdReq { binding: ns.binding.clone(), value: id.clone() },
+    )?
+    ObjectId { binding: ns.binding.clone(), id_hex: w.id, obj_name: .None }
+}
+
+/// Generates a new globally unique `ObjectId`.
+pub fn ObjectNamespace.unique_id(ns: ObjectNamespace) -> ObjectId needs { worker_sys.Host } fails { Error } {
+    ns.unique_id_with_jurisdiction("")?
+}
+
+/// Generates a new globally unique `ObjectId` constrained to `jurisdiction` (e.g. `"eu"`).
+pub fn ObjectNamespace.unique_id_with_jurisdiction(ns: ObjectNamespace, jurisdiction: str) -> ObjectId needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireDoIdReq, worker_sys.WireDoIdResp>(
+        worker_sys.OP_DO_UNIQUE_ID,
+        worker_sys.WireDoIdReq { binding: ns.binding.clone(), jurisdiction: jurisdiction.clone() },
+    )?
+    ObjectId { binding: ns.binding.clone(), id_hex: w.id, obj_name: .None }
+}
+
+/// Shorthand for `ns.id_from_name(name)?.get_stub()`.
+pub fn ObjectNamespace.get_by_name(ns: ObjectNamespace, name: str) -> Stub needs { worker_sys.Host } fails { Error } {
+    ns.id_from_name(name)?.get_stub()
+}
+
+/// Shorthand for `ns.id_from_name(name)?.get_stub_with_location_hint(hint)`.
+pub fn ObjectNamespace.get_by_name_with_location_hint(ns: ObjectNamespace, name: str, hint: str) -> Stub needs { worker_sys.Host } fails { Error } {
+    ns.id_from_name(name)?.get_stub_with_location_hint(hint)
+}
+
+/// Creates a `Stub` targeting `id`.
+pub fn ObjectId.get_stub(id: ObjectId) -> Stub {
+    Stub { binding: id.binding.clone(), id_hex: id.id_hex.clone(), location_hint: "" }
+}
+
+/// Creates a `Stub` targeting `id` with a Cloudflare location hint (e.g. `"wnam"`, `"weur"`).
+pub fn ObjectId.get_stub_with_location_hint(id: ObjectId, hint: str) -> Stub {
+    Stub { binding: id.binding.clone(), id_hex: id.id_hex.clone(), location_hint: hint.clone() }
+}
+
+/// Sends an HTTP `Request` to this Durable Object `Stub`.
+pub fn Stub.fetch_with_request(stub: Stub, req: Request) -> Response needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireDoStubFetchReq, worker_sys.WireFetchResp>(
+        worker_sys.OP_DO_STUB_FETCH,
+        worker_sys.WireDoStubFetchReq {
+            binding: stub.binding.clone()
+            id: stub.id_hex.clone()
+            location_hint: stub.location_hint.clone()
+            request: req.to_wire(stub.binding, "")
+        },
+    )?
+    Response.from_wire(resp)?
+}
+
+/// Sends a `GET` request for `url` to this Durable Object `Stub`.
+pub fn Stub.fetch_with_str(stub: Stub, url: str) -> Response needs { worker_sys.Host } fails { Error } {
+    let req = Request.new(url, .Get)?
+    stub.fetch_with_request(req)?
+}
+
+/// Calls a Workers RPC method on this Durable Object `Stub`.
+pub fn Stub.rpc_call<Res: std.Json>(stub: Stub, method: str, args_json: str) -> Res needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireRpcReq, worker_sys.WireRpcResp>(
+        worker_sys.OP_FETCHER_RPC,
+        worker_sys.WireRpcReq {
+            binding: stub.binding.clone()
+            stub_id: stub.id_hex.clone()
+            method: method.clone()
+            args_json: args_json.clone()
+        },
+    )?
+    std.json.decode<Res>(resp.result_json) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode DO RPC result" }
+    }
+}
+
+// ── DurableState & Storage ──────────────────────────────────────────────────
+
+/// Auto-response pair for hibernatable WebSockets (`WebSocketRequestResponsePair`).
+@derive(Eq, Show)
+pub struct WebSocketRequestResponsePair {
+    pub request: str
+    pub response: str
+}
+
+/// Incoming WebSocket message passed to a Durable Object `websocket_message` handler.
+@derive(Eq, Show)
+pub enum WebSocketIncomingMessage {
+    Text { text: str }
+    Binary { data: Vec<u8> }
+}
+
+/// Durable Object instance state (`state` passed into a Durable Object handler).
+@derive(Eq, Show)
+pub struct DurableState {
+    priv id_val: ObjectId
+}
+
+/// Creates a `DurableState` bound to `object_id`.
+pub fn DurableState.new(object_id: str, name: Option<str>) -> DurableState {
+    DurableState { id_val: ObjectId { binding: "", id_hex: object_id.clone(), obj_name: name.clone() } }
+}
+
+/// Returns this Durable Object's `ObjectId`.
+pub fn DurableState.id(s: DurableState) -> ObjectId { s.id_val.clone() }
+
+/// Returns the transactional key-value and SQLite `Storage` handle for this Durable Object.
+pub fn DurableState.storage(s: DurableState) -> Storage {
+    Storage { object_id: s.id_val.id_hex.clone() }
+}
+
+/// Accepts a hibernatable WebSocket with optional tags.
+pub fn DurableState.accept_websocket_with_tags(s: DurableState, ws_id: str, move tags: Vec<str>) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireDoWsReq, worker_sys.WireAck>(
+        worker_sys.OP_DO_WS_ACCEPT,
+        worker_sys.WireDoWsReq { object_id: s.id_val.id_hex.clone(), ws_id: ws_id.clone(), tags },
+    )?
+}
+
+/// Returns accepted hibernatable WebSocket IDs, optionally filtered by `tag`.
+pub fn DurableState.get_websockets(s: DurableState, tag: str) -> Vec<str> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireDoWsReq, worker_sys.WireDoWsListResp>(
+        worker_sys.OP_DO_WS_GET,
+        worker_sys.WireDoWsReq { object_id: s.id_val.id_hex.clone(), tag: tag.clone() },
+    )?
+    resp.ids
+}
+
+/// Returns tags associated with hibernatable WebSocket `ws_id`.
+pub fn DurableState.get_tags(s: DurableState, ws_id: str) -> Vec<str> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireDoWsReq, worker_sys.WireDoWsListResp>(
+        worker_sys.OP_DO_WS_GET_TAGS,
+        worker_sys.WireDoWsReq { object_id: s.id_val.id_hex.clone(), ws_id: ws_id.clone() },
+    )?
+    resp.ids
+}
+
+/// Configures a WebSocket auto-response pair that answers without waking the Durable Object.
+pub fn DurableState.set_websocket_auto_response(s: DurableState, pair: WebSocketRequestResponsePair) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireDoWsReq, worker_sys.WireAck>(
+        worker_sys.OP_DO_WS_SET_AUTO_RESPONSE,
+        worker_sys.WireDoWsReq {
+            object_id: s.id_val.id_hex.clone()
+            request_pattern: pair.request.clone()
+            response_text: pair.response.clone()
+        },
+    )?
+}
+
+/// Reads the configured WebSocket auto-response pair, if any.
+pub fn DurableState.get_websocket_auto_response(s: DurableState) -> Option<WebSocketRequestResponsePair> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireDoWsReq, worker_sys.WireDoAutoResp>(
+        worker_sys.OP_DO_WS_GET_AUTO_RESPONSE,
+        worker_sys.WireDoWsReq { object_id: s.id_val.id_hex.clone() },
+    )?
+    if !resp.found { return .None }
+    .Some(WebSocketRequestResponsePair { request: resp.request, response: resp.response })
+}
+
+/// Options for `Storage.list_with_options`.
+@derive(Eq, Show)
+pub struct ListOptions {
+    pub prefix: str = ""
+    pub start: str = ""
+    pub start_after: str = ""
+    pub end: str = ""
+    pub limit: u64 = 0u64
+    pub reverse: bool = false
+    pub allow_concurrency: bool = false
+    pub no_cache: bool = false
+}
+
+/// Transactional key-value, alarm, and SQLite storage inside a Durable Object.
+@derive(Eq, Show)
+pub struct Storage {
+    priv object_id: str
+}
+
+/// Reads and JSON-decodes `key` from Durable Object storage.
+pub fn Storage.get<T: std.Json>(st: Storage, key: str) -> Option<T> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireDoStorageReq, worker_sys.WireDoStorageGetResp>(
+        worker_sys.OP_DO_STORAGE_GET,
+        worker_sys.WireDoStorageReq { object_id: st.object_id.clone(), key: key.clone() },
+    )?
+    if !resp.found { return .None }
+    let v = std.json.decode<T>(resp.value_json) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode DO storage value for `${key}`" }
+    }
+    .Some(v)
+}
+
+/// Stores a JSON-serializable `value` at `key`.
+pub fn Storage.put<T: std.Json>(st: Storage, key: str, value: T) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireDoStorageReq, worker_sys.WireAck>(
+        worker_sys.OP_DO_STORAGE_PUT,
+        worker_sys.WireDoStorageReq {
+            object_id: st.object_id.clone()
+            key: key.clone()
+            value_json: std.json.encode<T>(value)
+        },
+    )?
+}
+
+/// Deletes `key` and returns `true` if it existed.
+pub fn Storage.delete(st: Storage, key: str) -> bool needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireDoStorageReq, worker_sys.WireBool>(
+        worker_sys.OP_DO_STORAGE_DELETE,
+        worker_sys.WireDoStorageReq { object_id: st.object_id.clone(), key: key.clone() },
+    )?
+    resp.value
+}
+
+/// Deletes `keys` and returns the number of keys actually removed.
+pub fn Storage.delete_multiple(st: Storage, move keys: Vec<str>) -> u64 needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireDoStorageReq, worker_sys.WireU64>(
+        worker_sys.OP_DO_STORAGE_DELETE_MULTIPLE,
+        worker_sys.WireDoStorageReq { object_id: st.object_id.clone(), keys },
+    )?
+    resp.value
+}
+
+/// Deletes all keys in Durable Object storage.
+pub fn Storage.delete_all(st: Storage) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireDoStorageReq, worker_sys.WireAck>(
+        worker_sys.OP_DO_STORAGE_DELETE_ALL,
+        worker_sys.WireDoStorageReq { object_id: st.object_id.clone() },
+    )?
+}
+
+/// Lists all entries matching `opts` as `(key, raw_json)` pairs.
+pub fn Storage.list_with_options(st: Storage, opts: ListOptions) -> Map<str, str> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireDoStorageReq, worker_sys.WireDoStorageMapResp>(
+        worker_sys.OP_DO_STORAGE_LIST,
+        worker_sys.WireDoStorageReq {
+            object_id: st.object_id.clone()
+            prefix: opts.prefix.clone()
+            start: opts.start.clone()
+            start_after: opts.start_after.clone()
+            end: opts.end.clone()
+            limit: opts.limit
+            reverse: opts.reverse
+            allow_concurrency: opts.allow_concurrency
+            no_cache: opts.no_cache
+        },
+    )?
+    let out: Map<str, str> = Map.new()
+    for pair in resp.entries { out.insert(pair.key.clone(), pair.value.clone()) }
+    out
+}
+
+/// Lists all entries in Durable Object storage.
+pub fn Storage.list(st: Storage) -> Map<str, str> needs { worker_sys.Host } fails { Error } {
+    st.list_with_options(ListOptions {})?
+}
+
+/// Reads the scheduled alarm timestamp (milliseconds since epoch), if set.
+pub fn Storage.get_alarm(st: Storage) -> Option<i64> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireDoStorageReq, worker_sys.WireDoAlarmResp>(
+        worker_sys.OP_DO_STORAGE_GET_ALARM,
+        worker_sys.WireDoStorageReq { object_id: st.object_id.clone() },
+    )?
+    if resp.has_alarm { .Some(resp.scheduled_time_ms) } else { .None }
+}
+
+/// Schedules an alarm at `scheduled_time_ms` (milliseconds since epoch).
+pub fn Storage.set_alarm(st: Storage, scheduled_time_ms: i64) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireDoStorageReq, worker_sys.WireAck>(
+        worker_sys.OP_DO_STORAGE_SET_ALARM,
+        worker_sys.WireDoStorageReq { object_id: st.object_id.clone(), scheduled_time_ms },
+    )?
+}
+
+/// Cancels any scheduled alarm on this Durable Object.
+pub fn Storage.delete_alarm(st: Storage) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireDoStorageReq, worker_sys.WireAck>(
+        worker_sys.OP_DO_STORAGE_DELETE_ALARM,
+        worker_sys.WireDoStorageReq { object_id: st.object_id.clone() },
+    )?
+}
+
+/// Synchronizes all pending writes to durable storage.
+pub fn Storage.sync(st: Storage) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireDoStorageReq, worker_sys.WireAck>(
+        worker_sys.OP_DO_STORAGE_SYNC,
+        worker_sys.WireDoStorageReq { object_id: st.object_id.clone() },
+    )?
+}
+
+/// Returns the SQLite `SqlStorage` handle for this Durable Object.
+pub fn Storage.sql(st: Storage) -> SqlStorage {
+    SqlStorage { object_id: st.object_id.clone() }
+}
+
+// ── Durable Object SQLite Storage (`worker/src/sql.rs`) ─────────────────────
+
+/// Typed parameter value for `SqlStorage.exec`.
+@derive(Eq, Show)
+pub enum SqlValue {
+    Null
+    Bool { value: bool }
+    Integer { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+    Blob { data: Vec<u8> }
+}
+
+/// Validates that `n` fits inside JavaScript's lossless safe integer range `±(2^53 - 1)`.
+pub fn SqlValue.from_safe_i64(n: i64) -> SqlValue fails { Error } {
+    if n < MIN_SAFE_SQL_INT || n > MAX_SAFE_SQL_INT {
+        fail Error.Durable { message: "SQLite integer ${n} exceeds JS safe integer bounds" }
+    }
+    .Integer { value: n }
+}
+
+/// Durable Object SQLite cursor holding returned rows and I/O counters.
+@derive(Eq, Show)
+pub struct SqlCursor {
+    pub columns: Vec<str>
+    pub rows_read: u64
+    pub rows_written: u64
+    priv rows_json: Vec<str>
+    priv index: u64 = 0u64
+}
+
+/// Decodes all rows in `cursor` into `Vec<T>`.
+pub fn SqlCursor.to_array<T: std.Json>(cursor: SqlCursor) -> Vec<T> fails { Error } {
+    let out: Vec<T> = []
+    for raw in cursor.rows_json {
+        let row = std.json.decode<T>(raw) catch {
+            std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode DO SQLite row" }
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// Pulls and decodes the next row from `cursor`, or `.None` at end of cursor.
+pub fn SqlCursor.next<T: std.Json>(mut cursor: SqlCursor) -> Option<T> fails { Error } {
+    if cursor.index >= cursor.rows_json.len() { return .None }
+    let raw = cursor.rows_json[cursor.index].clone()
+    cursor.index += 1u64
+    let row = std.json.decode<T>(raw) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode DO SQLite row" }
+    }
+    .Some(row)
+}
+
+/// Decodes exactly one row, failing if zero or more than one row were returned.
+pub fn SqlCursor.one<T: std.Json>(cursor: SqlCursor) -> T fails { Error } {
+    if cursor.rows_json.len() != 1u64 {
+        fail Error.Durable { message: "expected exactly 1 SQLite row, found ${cursor.rows_json.len()}" }
+    }
+    std.json.decode<T>(cursor.rows_json[0]) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode DO SQLite row" }
+    }
+}
+
+/// Handle to Durable Object SQLite storage (`state.storage().sql()`).
+@derive(Eq, Show)
+pub struct SqlStorage {
+    priv object_id: str
+}
+
+priv fn encode_sql_binding(v: SqlValue) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Integer { value } => "${value}"
+        .Float { value } => "${value}"
+        .Text { value } => std.json.encode<str>(value)
+        .Blob { data } => {
+            let b64 = worker_sys.encode_b64(data.view_of())
+            "{\"__sql_blob_b64\":${std.json.encode<str>(b64)}}"
+        }
+    }
+}
+
+/// Executes a SQL query with optional parameter bindings against Durable Object SQLite storage.
+pub fn SqlStorage.exec(sql: SqlStorage, query: str, bindings: Vec<SqlValue>) -> SqlCursor needs { worker_sys.Host } fails { Error } {
+    let parts: Vec<str> = []
+    for b in bindings { parts.push(encode_sql_binding(b)) }
+    let bindings_json = "[${std.text.join(parts, ",")}]"
+    let resp = host_call<worker_sys.WireDoSqlReq, worker_sys.WireDoSqlResp>(
+        worker_sys.OP_DO_SQL_EXEC,
+        worker_sys.WireDoSqlReq { object_id: sql.object_id.clone(), query: query.clone(), bindings_json },
+    )?
+    SqlCursor {
+        columns: resp.columns
+        rows_read: resp.rows_read
+        rows_written: resp.rows_written
+        rows_json: resp.rows_json
+    }
+}
+
+/// Returns the current SQLite database size in bytes.
+pub fn SqlStorage.database_size(sql: SqlStorage) -> u64 needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireName, worker_sys.WireU64>(
+        worker_sys.OP_DO_SQL_DATABASE_SIZE,
+        worker_sys.WireName { name: sql.object_id.clone() },
+    )?
+    resp.value
+}

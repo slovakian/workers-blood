@@ -1,0 +1,37 @@
+/// Router Cloudflare Worker example ported from `workers-rs/examples/router`.
+namespace example_router
+
+@derive(std.Json, Eq, Show)
+priv struct GenericResponse {
+    status: u16
+    message: str
+}
+
+@derive(Copy, Eq, Show)
+priv enum Route {
+    GetFoo
+    PostBar
+    DeleteBaz
+    GetUser
+}
+
+priv fn handle_fetch(move req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Response fails { worker.Error } {
+    let router = worker.Router.new<Route>()
+        .get("/foo", .GetFoo)?
+        .post("/bar", .PostBar)?
+        .delete("/baz", .DeleteBaz)?
+        .get("/users/:id", .GetUser)?
+    router.run(move req, env) { route, move _req, move ctx =>
+        match route {
+            .GetFoo => worker.Response.from_json<GenericResponse>(GenericResponse { status: 200u16, message: "You reached a GET route!" })?
+            .PostBar => worker.Response.from_json<GenericResponse>(GenericResponse { status: 200u16, message: "You reached a POST route!" })?
+            .DeleteBaz => worker.Response.from_json<GenericResponse>(GenericResponse { status: 200u16, message: "You reached a DELETE route!" })?
+            .GetUser => worker.Response.from_json<GenericResponse>(GenericResponse { status: 200u16, message: "User ${ctx.param("id") ?? "unknown"}" })?
+        }
+    }?
+}
+
+@export("wb_fetch")
+pub fn wb_fetch(raw_req: [u8]) -> i32 needs { worker_wasm.WasmBridge } {
+    provide { worker_wasm.Host } { worker_wasm.run_export(raw_req) { json => worker.dispatch_fetch(json, true, { move req, env, ctx => try handle_fetch(move req, env, ctx) }) } }
+}

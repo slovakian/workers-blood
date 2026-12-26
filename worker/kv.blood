@@ -1,0 +1,325 @@
+/// Cloudflare Workers KV bindings (`KvStore`, builders, bulk get, metadata, list)
+/// ported from `workers-rs/worker/src/kv/`.
+namespace worker
+
+/// Handle to a Cloudflare Workers KV namespace binding.
+@derive(Eq, Show)
+pub struct KvStore {
+    priv binding: str
+}
+
+/// Creates a `KvStore` handle for `binding`.
+pub fn KvStore.new(binding: str) -> KvStore {
+    KvStore { binding: binding.clone() }
+}
+
+/// Returns the binding name of this KV namespace.
+pub fn KvStore.binding(kv: KvStore) -> str { kv.binding.clone() }
+
+/// Result pairing a KV value with optional JSON metadata `M`.
+@derive(Eq, Show)
+pub struct KvValueWithMetadata<T, M> {
+    pub value: Option<T>
+    pub metadata: Option<M>
+}
+
+/// One key entry returned by `KvStore.list`.
+@derive(Eq, Show)
+pub struct KvKey {
+    pub name: str
+    pub expiration: Option<u64> = .None
+    pub metadata_json: Option<str> = .None
+}
+
+/// Paginated response returned by `KvListBuilder.execute`.
+@derive(Eq, Show)
+pub struct KvListResponse {
+    pub keys: Vec<KvKey>
+    pub list_complete: bool
+    pub cursor: Option<str>
+}
+
+/// Builder for single-key KV reads (`kv.get("key")`).
+@derive(Eq, Show)
+pub struct KvGetBuilder {
+    priv binding: str
+    priv key: str
+    priv ttl: u64 = 0u64
+}
+
+/// Builder for bulk KV reads (`kv.get_bulk(["a", "b"])`).
+@derive(Eq, Show)
+pub struct KvGetBulkBuilder {
+    priv binding: str
+    priv keys: Vec<str>
+    priv ttl: u64 = 0u64
+}
+
+/// One decoded item from a bulk KV read.
+@derive(Eq, Show)
+pub struct KvBulkEntry<T> {
+    pub key: str
+    pub value: Option<T>
+    pub metadata_json: Option<str> = .None
+}
+
+/// Builder for KV writes (`kv.put("key", "value")`).
+@derive(Eq, Show)
+pub struct KvPutBuilder {
+    priv binding: str
+    priv key: str
+    priv value_b64: str
+    priv expiration_ts: u64 = 0u64
+    priv ttl_secs: u64 = 0u64
+    priv metadata_json: str = ""
+    priv has_metadata: bool = false
+}
+
+/// Builder for paginated KV key listing (`kv.list()`).
+@derive(Eq, Show)
+pub struct KvListBuilder {
+    priv binding: str
+    priv prefix_val: str = ""
+    priv limit_val: u64 = 1000u64
+    priv cursor_val: str = ""
+}
+
+/// Starts a single-key read for `key`.
+pub fn KvStore.get(kv: KvStore, key: str) -> KvGetBuilder {
+    KvGetBuilder { binding: kv.binding.clone(), key: key.clone() }
+}
+
+/// Starts a bulk read for `keys` (Cloudflare Workers enforces 1..=100 keys).
+pub fn KvStore.get_bulk(kv: KvStore, move keys: Vec<str>) -> KvGetBulkBuilder {
+    KvGetBulkBuilder { binding: kv.binding.clone(), keys }
+}
+
+/// Starts a UTF-8 string write for `key`.
+pub fn KvStore.put(kv: KvStore, key: str, value: str) -> KvPutBuilder {
+    KvStore.put_bytes(kv, key, std.bytes.of_str(value).view_of())
+}
+
+/// Starts a raw byte write for `key`.
+pub fn KvStore.put_bytes(kv: KvStore, key: str, value: [u8]) -> KvPutBuilder {
+    KvPutBuilder {
+        binding: kv.binding.clone()
+        key: key.clone()
+        value_b64: worker_sys.encode_b64(value)
+    }
+}
+
+/// Starts a JSON-serialized write for `key`.
+pub fn KvStore.put_json<T: std.Json>(kv: KvStore, key: str, value: T) -> KvPutBuilder {
+    kv.put(key, std.json.encode<T>(value))
+}
+
+/// Deletes `key` from the KV namespace.
+pub fn KvStore.delete(kv: KvStore, key: str) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireKvDeleteReq, worker_sys.WireAck>(
+        worker_sys.OP_KV_DELETE,
+        worker_sys.WireKvDeleteReq { binding: kv.binding.clone(), key: key.clone() },
+    )?
+}
+
+/// Starts a paginated `list` query on the KV namespace.
+pub fn KvStore.list(kv: KvStore) -> KvListBuilder {
+    KvListBuilder { binding: kv.binding.clone() }
+}
+
+// ── KvGetBuilder ────────────────────────────────────────────────────────────
+
+/// Sets edge cache TTL in seconds (minimum 60 in Cloudflare Workers).
+pub fn KvGetBuilder.cache_ttl(move b: KvGetBuilder, seconds: u64) -> KvGetBuilder {
+    b.ttl = seconds
+    b
+}
+
+/// Reads the value as raw bytes.
+pub fn KvGetBuilder.bytes(b: KvGetBuilder) -> Option<Vec<u8>> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireKvGetReq, worker_sys.WireKvGetResp>(
+        worker_sys.OP_KV_GET,
+        worker_sys.WireKvGetReq {
+            binding: b.binding.clone()
+            key: b.key.clone()
+            kind: "arrayBuffer"
+            cache_ttl: b.ttl
+            with_metadata: false
+        },
+    )?
+    if !resp.found { return .None }
+    let bytes = worker_sys.decode_b64(resp.value_b64) catch {
+        std.Malformed => fail Error.Kv { message: "corrupt base64 in KV value" }
+    }
+    .Some(bytes)
+}
+
+/// Reads the value as UTF-8 text.
+pub fn KvGetBuilder.text(b: KvGetBuilder) -> Option<str> needs { worker_sys.Host } fails { Error } {
+    let .Some(raw) = b.bytes()? else { return .None }
+    let s = std.text.from_utf8(raw) catch {
+        std.Malformed => fail Error.Utf8 { message: "KV value is not valid UTF-8" }
+    }
+    .Some(s)
+}
+
+/// Reads and JSON-decodes the value into `T`.
+pub fn KvGetBuilder.json<T: std.Json>(b: KvGetBuilder) -> Option<T> needs { worker_sys.Host } fails { Error } {
+    let .Some(s) = b.text()? else { return .None }
+    let v = std.json.decode<T>(s) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode KV JSON value" }
+    }
+    .Some(v)
+}
+
+/// Reads UTF-8 text along with JSON-decoded metadata `M`.
+pub fn KvGetBuilder.text_with_metadata<M: std.Json>(b: KvGetBuilder) -> KvValueWithMetadata<str, M> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireKvGetReq, worker_sys.WireKvGetResp>(
+        worker_sys.OP_KV_GET,
+        worker_sys.WireKvGetReq {
+            binding: b.binding.clone()
+            key: b.key.clone()
+            kind: "text"
+            cache_ttl: b.ttl
+            with_metadata: true
+        },
+    )?
+    if !resp.found { return KvValueWithMetadata<str, M> { value: .None, metadata: .None } }
+    let raw = worker_sys.decode_b64(resp.value_b64) catch {
+        std.Malformed => fail Error.Kv { message: "corrupt base64 in KV value" }
+    }
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed => fail Error.Utf8 { message: "KV value is not valid UTF-8" }
+    }
+    let meta: Option<M> = if resp.has_metadata && !resp.metadata_json.is_empty() {
+        let decoded = std.json.decode<M>(resp.metadata_json) catch {
+            std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode KV metadata" }
+        }
+        .Some(decoded)
+    } else {
+        .None
+    }
+    KvValueWithMetadata<str, M> { value: .Some(text), metadata: meta }
+}
+
+// ── KvGetBulkBuilder ────────────────────────────────────────────────────────
+
+/// Sets edge cache TTL in seconds for bulk KV reads.
+pub fn KvGetBulkBuilder.cache_ttl(move b: KvGetBulkBuilder, seconds: u64) -> KvGetBulkBuilder {
+    b.ttl = seconds
+    b
+}
+
+/// Executes the bulk read and returns UTF-8 text entries in request key order.
+pub fn KvGetBulkBuilder.text(b: KvGetBulkBuilder) -> Vec<KvBulkEntry<str>> needs { worker_sys.Host } fails { Error } {
+    if b.keys.is_empty() || b.keys.len() > 100u64 {
+        fail Error.Kv { message: "KV get_bulk requires between 1 and 100 keys" }
+    }
+    let resp = host_call<worker_sys.WireKvBulkReq, worker_sys.WireKvBulkResp>(
+        worker_sys.OP_KV_GET_BULK,
+        worker_sys.WireKvBulkReq {
+            binding: b.binding.clone()
+            keys: b.keys.clone()
+            kind: "text"
+            cache_ttl: b.ttl
+            with_metadata: true
+        },
+    )?
+    let out: Vec<KvBulkEntry<str>> = []
+    for item in resp.items {
+        let val: Option<str> = if item.found {
+            let raw = worker_sys.decode_b64(item.value_b64) catch {
+                std.Malformed => fail Error.Kv { message: "corrupt base64 in bulk KV item" }
+            }
+            let s = std.text.from_utf8(raw) catch {
+                std.Malformed => fail Error.Utf8 { message: "bulk KV item is not valid UTF-8" }
+            }
+            .Some(s)
+        } else {
+            .None
+        }
+        let meta: Option<str> = if item.has_metadata { .Some(item.metadata_json.clone()) } else { .None }
+        out.push(KvBulkEntry<str> { key: item.key.clone(), value: val, metadata_json: meta })
+    }
+    out
+}
+
+// ── KvPutBuilder & KvListBuilder ────────────────────────────────────────────
+
+/// Sets an absolute Unix timestamp (seconds) after which the key expires.
+pub fn KvPutBuilder.expiration(move b: KvPutBuilder, unix_seconds: u64) -> KvPutBuilder {
+    b.expiration_ts = unix_seconds
+    b
+}
+
+/// Sets a relative TTL (seconds) after which the key expires.
+pub fn KvPutBuilder.expiration_ttl(move b: KvPutBuilder, seconds: u64) -> KvPutBuilder {
+    b.ttl_secs = seconds
+    b
+}
+
+/// Attaches JSON-serializable metadata `M` to the KV entry.
+pub fn KvPutBuilder.metadata<M: std.Json>(move b: KvPutBuilder, meta: M) -> KvPutBuilder {
+    b.metadata_json = std.json.encode<M>(meta)
+    b.has_metadata = true
+    b
+}
+
+/// Commits the KV write.
+pub fn KvPutBuilder.execute(b: KvPutBuilder) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireKvPutReq, worker_sys.WireAck>(
+        worker_sys.OP_KV_PUT,
+        worker_sys.WireKvPutReq {
+            binding: b.binding.clone()
+            key: b.key.clone()
+            value_b64: b.value_b64.clone()
+            expiration: b.expiration_ts
+            expiration_ttl: b.ttl_secs
+            metadata_json: b.metadata_json.clone()
+            has_metadata: b.has_metadata
+        },
+    )?
+}
+
+/// Filters keys by prefix.
+pub fn KvListBuilder.prefix(move b: KvListBuilder, prefix: str) -> KvListBuilder {
+    b.prefix_val = prefix.clone()
+    b
+}
+
+/// Caps the number of keys returned in one page (max 1000).
+pub fn KvListBuilder.limit(move b: KvListBuilder, limit: u64) -> KvListBuilder {
+    b.limit_val = limit
+    b
+}
+
+/// Resumes listing from a previous `KvListResponse.cursor`.
+pub fn KvListBuilder.cursor(move b: KvListBuilder, cursor: str) -> KvListBuilder {
+    b.cursor_val = cursor.clone()
+    b
+}
+
+/// Executes the KV `list` operation.
+pub fn KvListBuilder.execute(b: KvListBuilder) -> KvListResponse needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireKvListReq, worker_sys.WireKvListResp>(
+        worker_sys.OP_KV_LIST,
+        worker_sys.WireKvListReq {
+            binding: b.binding.clone()
+            prefix: b.prefix_val.clone()
+            limit: b.limit_val
+            cursor: b.cursor_val.clone()
+        },
+    )?
+    let keys: Vec<KvKey> = []
+    for k in resp.keys {
+        keys.push(KvKey {
+            name: k.name.clone()
+            expiration: if k.has_expiration { .Some(k.expiration) } else { .None }
+            metadata_json: if k.has_metadata { .Some(k.metadata_json.clone()) } else { .None }
+        })
+    }
+    KvListResponse {
+        keys
+        list_complete: resp.list_complete
+        cursor: if resp.cursor.is_empty() { .None } else { .Some(resp.cursor) }
+    }
+}

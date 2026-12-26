@@ -1,0 +1,241 @@
+/// `FormData`, `FormEntry`, and `FormFile` with RFC 7578 multipart and URL-encoded parsing.
+namespace worker
+
+/// An uploaded file entry inside `FormData`.
+@derive(Eq, Show)
+pub struct FormFile {
+    priv file_name: str
+    priv content_type: str
+    priv data: Vec<u8>
+    priv modified_ms: u64 = 0u64
+}
+
+/// Constructs a new `FormFile` from raw bytes and a filename.
+pub fn FormFile.new(move data: Vec<u8>, name: str) -> FormFile {
+    FormFile {
+        file_name: name.clone()
+        content_type: "application/octet-stream"
+        data
+        modified_ms: 0u64
+    }
+}
+
+/// Constructs a `FormFile` with an explicit MIME `content_type`.
+pub fn FormFile.with_type(move data: Vec<u8>, name: str, content_type: str) -> FormFile {
+    FormFile {
+        file_name: name.clone()
+        content_type: content_type.clone()
+        data
+        modified_ms: 0u64
+    }
+}
+
+/// Returns the filename of this uploaded file.
+pub fn FormFile.name(f: FormFile) -> str { f.file_name.clone() }
+
+/// Returns the byte length of this uploaded file.
+pub fn FormFile.size(f: FormFile) -> u64 { f.data.len() }
+
+/// Returns the MIME content type of this uploaded file.
+pub fn FormFile.content_type(f: FormFile) -> str { f.content_type.clone() }
+
+/// Returns the raw bytes of this uploaded file.
+pub fn FormFile.bytes(f: FormFile) -> Vec<u8> { f.data.clone() }
+
+/// Decodes this file's bytes as UTF-8 text.
+pub fn FormFile.text(f: FormFile) -> str fails { Error } {
+    std.text.from_utf8(f.data) catch {
+        std.Malformed => fail Error.Utf8 { message: "file `${f.file_name}` is not valid UTF-8" }
+    }
+}
+
+/// Returns the last-modified timestamp in milliseconds since Unix epoch.
+pub fn FormFile.last_modified(f: FormFile) -> u64 { f.modified_ms }
+
+/// A single `FormData` entry: either a string field or an uploaded `FormFile`.
+@derive(Eq, Show)
+pub enum FormEntry {
+    Field { value: str }
+    File { file: FormFile }
+}
+
+/// Stored `(name, entry)` pair inside `FormData`.
+@derive(Eq, Show)
+pub struct FormRecord {
+    pub name: str
+    pub entry: FormEntry
+}
+
+/// Multipart or URL-encoded HTTP form payload.
+@derive(Eq, Show)
+pub struct FormData {
+    priv records: Vec<FormRecord> = []
+}
+
+/// Creates an empty `FormData`.
+pub fn FormData.new() -> FormData {
+    FormData { records: [] }
+}
+
+/// Appends a text field entry.
+pub fn FormData.append_field(mut fd: FormData, name: str, value: str) {
+    fd.records.push(FormRecord { name: name.clone(), entry: .Field { value: value.clone() } })
+}
+
+/// Appends a file entry.
+pub fn FormData.append_file(mut fd: FormData, name: str, move file: FormFile) {
+    fd.records.push(FormRecord { name: name.clone(), entry: .File { file } })
+}
+
+/// Replaces all entries for `name` with a single text field.
+pub fn FormData.set_field(mut fd: FormData, name: str, value: str) {
+    fd.delete(name)
+    fd.append_field(name, value)
+}
+
+/// Removes all entries matching `name`.
+pub fn FormData.delete(mut fd: FormData, name: str) {
+    let kept: Vec<FormRecord> = []
+    for rec in fd.records {
+        if rec.name != name { kept.push(rec.clone()) }
+    }
+    fd.records = move kept
+}
+
+/// Returns `true` if `fd` contains any entry named `name`.
+pub fn FormData.has(fd: FormData, name: str) -> bool {
+    for rec in fd.records {
+        if rec.name == name { return true }
+    }
+    false
+}
+
+/// Returns the first entry matching `name`, if any.
+pub fn FormData.get(fd: FormData, name: str) -> Option<FormEntry> {
+    for rec in fd.records {
+        if rec.name == name { return .Some(rec.entry.clone()) }
+    }
+    .None
+}
+
+/// Returns the first string field matching `name`, or `.None` if absent or a file.
+pub fn FormData.get_field(fd: FormData, name: str) -> Option<str> {
+    match fd.get(name) {
+        .Some(.Field { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+/// Returns all entries matching `name` in insertion order.
+pub fn FormData.get_all(fd: FormData, name: str) -> Vec<FormEntry> {
+    let out: Vec<FormEntry> = []
+    for rec in fd.records {
+        if rec.name == name { out.push(rec.entry.clone()) }
+    }
+    out
+}
+
+/// Returns all entries in `fd`.
+pub fn FormData.entries(fd: FormData) -> Vec<FormRecord> {
+    fd.records.clone()
+}
+
+/// Parses an `application/x-www-form-urlencoded` body into `FormData`.
+pub fn FormData.parse_urlencoded(body: str) -> FormData fails { Error } {
+    let fd = FormData.new()
+    let pairs = parse_query_pairs(body)?
+    for pair in pairs {
+        fd.append_field(pair.key, pair.value)
+    }
+    fd
+}
+
+/// Extracts the `boundary=...` parameter from a `multipart/form-data` `Content-Type` header.
+pub fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    let lower = ascii_lower(content_type)
+    let pos = lower.find("boundary=") catch { NotFound => return .None }
+    let rest = content_type[pos + 9u64..content_type.len()].trim()
+    let end = rest.find(";") catch { NotFound => rest.len() }
+    let raw = rest[0u64..end].trim()
+    if raw.len() >= 2u64 && raw.starts_with("\"") && raw.ends_with("\"") {
+        return .Some(raw[1u64..raw.len() - 1u64].clone())
+    }
+    if raw.is_empty() { .None } else { .Some(raw) }
+}
+
+priv fn extract_quoted_param(header: str, key: str) -> Option<str> {
+    let needle = "${key}=\""
+    let pos = header.find(needle) catch { NotFound => return .None }
+    let start = pos + needle.len()
+    let end = header.find_from("\"", start) catch { NotFound => return .None }
+    .Some(header[start..end].clone())
+}
+
+priv fn parse_multipart_part(part: str, mut fd: FormData) {
+    let sep_pos = part.find("\r\n\r\n") catch { NotFound => part.len() }
+    let sep_len = 4u64
+    let actual_pos = if sep_pos < part.len() {
+        sep_pos
+    } else {
+        let lf = part.find("\n\n") catch { NotFound => return }
+        sep_len = 2u64
+        lf
+    }
+    let header_block = part[0u64..actual_pos].clone()
+    let body_raw = part[actual_pos + sep_len..part.len()].clone()
+    let body = if body_raw.ends_with("\r\n") {
+        body_raw[0u64..body_raw.len() - 2u64].clone()
+    } else if body_raw.ends_with("\n") {
+        body_raw[0u64..body_raw.len() - 1u64].clone()
+    } else {
+        body_raw
+    }
+    let field_name = ""
+    let file_name: Option<str> = .None
+    let content_type = "application/octet-stream"
+    for line in header_block.lines() {
+        let lower = ascii_lower(line)
+        if lower.starts_with("content-disposition:") {
+            if extract_quoted_param(line, "name") is .Some(n) { field_name = n }
+            if extract_quoted_param(line, "filename") is .Some(f) { file_name = .Some(f) }
+        } else if lower.starts_with("content-type:") {
+            content_type = line[13u64..line.len()].trim()
+        }
+    }
+    if field_name.is_empty() { return }
+    match file_name {
+        .Some(fname) => {
+            let bytes = std.bytes.of_str(body)
+            fd.append_file(field_name, FormFile.with_type(move bytes, fname, content_type))
+        }
+        .None => fd.append_field(field_name, body)
+    }
+}
+
+/// Parses a `multipart/form-data` payload using `boundary`.
+pub fn FormData.parse_multipart(body: [u8], boundary: str) -> FormData fails { Error } {
+    if boundary.is_empty() {
+        fail Error.BadEncoding
+    }
+    let text = std.text.from_utf8_slice(body) catch {
+        std.Malformed => fail Error.Utf8 { message: "multipart body is not valid UTF-8" }
+    }
+    let delim = "--${boundary}"
+    let fd = FormData.new()
+    let parts = text.split(delim)
+    for i in 1u64..parts.len() {
+        let p = parts[i].clone()
+        if p.starts_with("--") { break }
+        let trimmed = if p.starts_with("\r\n") {
+            p[2u64..p.len()].clone()
+        } else if p.starts_with("\n") {
+            p[1u64..p.len()].clone()
+        } else {
+            p
+        }
+        if !trimmed.is_empty() {
+            parse_multipart_part(trimmed, mut fd)
+        }
+    }
+    fd
+}

@@ -1,0 +1,185 @@
+/// HTTP `Request` representation for incoming and outbound Worker requests.
+namespace worker
+
+/// An HTTP request carrying method, URL, path, headers, optional body, `Cf`, and `AbortSignal`.
+@derive(Eq, Show)
+pub struct Request {
+    priv req_method: Method
+    priv req_url: str
+    priv req_path: str
+    priv req_headers: Headers
+    priv req_cf: Option<Cf>
+    priv req_body: Option<Vec<u8>>
+    priv body_consumed: bool = false
+    priv redirect: RequestRedirect = .Follow
+    priv cf_props_json: str = ""
+    priv req_signal: AbortSignal = AbortSignal {}
+}
+
+/// Constructs a new `Request` with `url` and `method`.
+pub fn Request.new(url: str, method: Method) -> Request fails { Error } {
+    if url.is_empty() {
+        fail Error.InvalidUrl { message: "request URL cannot be empty" }
+    }
+    Request {
+        req_method: method
+        req_url: url.clone()
+        req_path: path_from_url(url)
+        req_headers: Headers.new()
+        req_cf: .None
+        req_body: .None
+    }
+}
+
+/// Constructs a new `Request` with explicit `RequestInit` options.
+pub fn Request.new_with_init(url: str, move init: RequestInit) -> Request fails { Error } {
+    if url.is_empty() {
+        fail Error.InvalidUrl { message: "request URL cannot be empty" }
+    }
+    let cf_json = match init.cf {
+        .Some(props) => std.json.encode<CfProperties>(props)
+        .None => ""
+    }
+    Request {
+        req_method: init.method
+        req_url: url.clone()
+        req_path: path_from_url(url)
+        req_headers: init.headers
+        req_cf: .None
+        req_body: init.body
+        redirect: init.redirect
+        cf_props_json: cf_json
+    }
+}
+
+/// Constructs a `Request` from an inbound wire envelope.
+pub fn Request.from_wire(wire: worker_sys.WireInboundFetch) -> Request fails { Error } {
+    let method = Method.from_str(wire.method)?
+    let body: Option<Vec<u8>> = if wire.has_body {
+        let decoded = worker_sys.decode_b64(wire.body_b64) catch {
+            std.Malformed => fail Error.BadEncoding
+        }
+        .Some(decoded)
+    } else {
+        .None
+    }
+    Request {
+        req_method: method
+        req_url: wire.url.clone()
+        req_path: path_from_url(wire.url)
+        req_headers: Headers.from_wire(wire.headers)
+        req_cf: Cf.from_json(wire.cf_json)
+        req_body: body
+    }
+}
+
+/// Serializes `req` into a `worker_sys.WireFetchReq` for outbound host calls.
+pub fn Request.to_wire(req: Request, binding: str, worker_name: str) -> worker_sys.WireFetchReq {
+    let has_body = req.req_body.is_some()
+    let body_b64 = match req.req_body {
+        .Some(bytes) => worker_sys.encode_b64(bytes.view_of())
+        .None => ""
+    }
+    worker_sys.WireFetchReq {
+        binding: binding.clone()
+        worker_name: worker_name.clone()
+        url: req.req_url.clone()
+        method: req.req_method.as_str()
+        headers: req.req_headers.to_wire()
+        body_b64
+        has_body
+        redirect: req.redirect.as_str()
+        cf_json: req.cf_props_json.clone()
+    }
+}
+
+/// Returns the HTTP `Method` of `req`.
+pub fn Request.method(req: Request) -> Method { req.req_method }
+
+/// Returns the full URL string of `req`.
+pub fn Request.url(req: Request) -> str { req.req_url.clone() }
+
+/// Returns the parsed WHATWG `std.url.Url` of `req`.
+pub fn Request.parsed_url(req: Request) -> std.url.Url fails { Error } {
+    parse_url(req.req_url)?
+}
+
+/// Returns the URL path component (without query or fragment).
+pub fn Request.path(req: Request) -> str { req.req_path.clone() }
+
+/// Returns a copy of `req`'s `Headers`.
+pub fn Request.headers(req: Request) -> Headers { req.req_headers.clone() }
+
+/// Replaces `req`'s headers.
+pub fn Request.with_headers(move req: Request, move headers: Headers) -> Request {
+    req.req_headers = move headers
+    req
+}
+
+/// Returns the incoming Cloudflare `Cf` metadata if present.
+pub fn Request.cf(req: Request) -> Option<Cf> { req.req_cf.clone() }
+
+/// Returns the `AbortSignal` associated with `req`.
+pub fn Request.signal(req: Request) -> AbortSignal { req.req_signal.clone() }
+
+/// Attaches an `AbortSignal` to `req`.
+pub fn Request.with_signal(move req: Request, move signal: AbortSignal) -> Request {
+    req.req_signal = move signal
+    req
+}
+
+/// Returns `true` if `req`'s body has already been consumed.
+pub fn Request.body_used(req: Request) -> bool { req.body_consumed }
+
+/// Reads `req`'s body as raw bytes, failing with `Error.BodyUsed` if already consumed.
+pub fn Request.bytes(mut req: Request) -> Vec<u8> fails { Error } {
+    if req.body_consumed { fail Error.BodyUsed }
+    req.body_consumed = true
+    req.req_body.clone() ?? []
+}
+
+/// Reads `req`'s body as UTF-8 text, failing with `Error.BodyUsed` if already consumed.
+pub fn Request.text(mut req: Request) -> str fails { Error } {
+    let raw = req.bytes()?
+    std.text.from_utf8(raw) catch {
+        std.Malformed => fail Error.Utf8 { message: "request body is not valid UTF-8" }
+    }
+}
+
+/// Reads and deserializes `req`'s JSON body into `T`.
+pub fn Request.json<T: std.Json>(mut req: Request) -> T fails { Error } {
+    let raw = req.text()?
+    std.json.decode<T>(raw) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to parse request JSON body" }
+    }
+}
+
+/// Reads and parses `req`'s body as `FormData` (supporting both `multipart/form-data` and `application/x-www-form-urlencoded`).
+pub fn Request.form_data(mut req: Request) -> FormData fails { Error } {
+    let ct = req.req_headers.get("content-type")? ?? ""
+    let lower = ascii_lower(ct)
+    let raw = req.bytes()?
+    if lower.contains("multipart/form-data") {
+        let .Some(boundary) = extract_multipart_boundary(ct) else {
+            fail Error.BadEncoding
+        }
+        return FormData.parse_multipart(raw.view_of(), boundary)?
+    }
+    if lower.contains("application/x-www-form-urlencoded") || lower.is_empty() {
+        let text = std.text.from_utf8(raw) catch {
+            std.Malformed => fail Error.Utf8 { message: "form body is not valid UTF-8" }
+        }
+        return FormData.parse_urlencoded(text)?
+    }
+    fail Error.BadEncoding
+}
+
+/// Returns a single decoded query parameter from `req`'s URL, if present.
+pub fn Request.query_param(req: Request, key: str) -> Option<str> fails { Error } {
+    url_query_param(req.req_url, key)?
+}
+
+/// Returns all decoded query parameter pairs from `req`'s URL.
+pub fn Request.query_params(req: Request) -> Vec<QueryParam> fails { Error } {
+    parse_query_pairs(query_from_url(req.req_url))?
+}

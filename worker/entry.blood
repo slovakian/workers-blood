@@ -1,0 +1,198 @@
+/// Typed entrypoint dispatchers bridging inbound JSON wire payloads to user Worker handlers.
+///
+/// Replaces `worker-macros` (`#[event(fetch)]`, etc.) with ordinary Blood functions so
+/// every entrypoint is statically typed, natively testable, and handles async suspension cleanly.
+namespace worker
+
+/// Runs a `fetch` handler against raw wire JSON, mirroring `#[event(fetch)]` and
+/// `#[event(fetch, respond_with_errors)]`.
+pub fn dispatch_fetch(
+    raw_req: str,
+    respond_with_errors: bool,
+    handler: (move Request, Env, Context) -> Result<Response, Error>,
+) -> worker_sys.DispatchOutcome needs { worker_sys.Host } {
+    let wire = std.json.decode<worker_sys.WireInboundFetch>(raw_req) catch {
+        std.json.Bad { .. } => {
+            return fetch_error_response(Error.Serialization { message: "invalid inbound fetch JSON" }, respond_with_errors)
+        }
+    }
+    let ctx = Context.with_props_json(wire.props_json)
+    let req = Request.from_wire(wire) catch {
+        err => return fetch_error_response(err, respond_with_errors)
+    }
+    match handler(move req, Env.new(), ctx) {
+        .Ok(res) => .Ok { payload: std.json.encode<worker_sys.WireFetchResp>(res.to_wire()) }
+        .Err(err) => {
+            if err.is_suspended() { return .Suspended }
+            console_error(err.message())
+            fetch_error_response(err, respond_with_errors)
+        }
+    }
+}
+
+priv fn fetch_error_response(err: Error, respond_with_errors: bool) -> worker_sys.DispatchOutcome {
+    let body = if respond_with_errors { err.message() } else { "INTERNAL SERVER ERROR" }
+    let res = Response {
+        body_data: .Bytes { data: std.bytes.of_str(body) }
+        status: 500u16
+        hdrs: Headers.new()
+    }
+    .Ok { payload: std.json.encode<worker_sys.WireFetchResp>(res.to_wire()) }
+}
+
+priv fn wire_err_outcome(err: Error) -> worker_sys.DispatchOutcome {
+    if err.is_suspended() { return .Suspended }
+    .Err { payload: std.json.encode<worker_sys.WireError>(err.to_wire()) }
+}
+
+/// Runs a Cron Trigger `scheduled` handler against raw wire JSON.
+pub fn dispatch_scheduled(
+    raw_event: str,
+    handler: (ScheduledEvent, Env, ScheduleContext) -> Result<(), Error>,
+) -> worker_sys.DispatchOutcome {
+    let wire = std.json.decode<worker_sys.WireInboundScheduled>(raw_event) catch {
+        std.json.Bad { .. } => return wire_err_outcome(Error.Serialization { message: "invalid inbound scheduled JSON" })
+    }
+    match handler(ScheduledEvent.from_wire(wire), Env.new(), ScheduleContext {}) {
+        .Ok(_) => .Ok { payload: "{\"ok\":true}" }
+        .Err(err) => wire_err_outcome(err)
+    }
+}
+
+/// Runs a Cloudflare Queues consumer `queue` handler against raw wire JSON.
+/// Returning `.Err` rejects the JS Promise so the runtime retries the batch.
+pub fn dispatch_queue(
+    raw_batch: str,
+    handler: (MessageBatch, Env, Context) -> Result<(), Error>,
+) -> worker_sys.DispatchOutcome {
+    let wire = std.json.decode<worker_sys.WireInboundQueue>(raw_batch) catch {
+        std.json.Bad { .. } => return wire_err_outcome(Error.Serialization { message: "invalid inbound queue JSON" })
+    }
+    match handler(MessageBatch.from_wire(wire), Env.new(), Context.new()) {
+        .Ok(_) => .Ok { payload: "{\"ok\":true}" }
+        .Err(err) => wire_err_outcome(err)
+    }
+}
+
+/// Runs an Email Worker `email` handler against raw wire JSON.
+pub fn dispatch_email(
+    raw_email: str,
+    handler: (ForwardableEmailMessage, Env, Context) -> Result<(), Error>,
+) -> worker_sys.DispatchOutcome {
+    let wire = std.json.decode<worker_sys.WireInboundEmail>(raw_email) catch {
+        std.json.Bad { .. } => return wire_err_outcome(Error.Serialization { message: "invalid inbound email JSON" })
+    }
+    let msg = ForwardableEmailMessage.from_wire(wire) catch { err => return wire_err_outcome(err) }
+    match handler(msg, Env.new(), Context.new()) {
+        .Ok(_) => .Ok { payload: "{\"ok\":true}" }
+        .Err(err) => wire_err_outcome(err)
+    }
+}
+
+/// Runs an inbound TCP `connect` handler against raw wire JSON.
+pub fn dispatch_connect_tcp(
+    raw_connect: str,
+    handler: (Socket, Env, Context) -> Result<(), Error>,
+) -> worker_sys.DispatchOutcome {
+    let wire = std.json.decode<worker_sys.WireInboundConnect>(raw_connect) catch {
+        std.json.Bad { .. } => return wire_err_outcome(Error.Serialization { message: "invalid inbound connect JSON" })
+    }
+    if wire.protocol == "udp" {
+        return wire_err_outcome(Error.JsError { message: "expected TCP socket, got UDP" })
+    }
+    match handler(Socket.from_id(wire.socket_id), Env.new(), Context.new()) {
+        .Ok(_) => .Ok { payload: "{\"ok\":true}" }
+        .Err(err) => wire_err_outcome(err)
+    }
+}
+
+/// Runs an inbound UDP `connect(udp)` handler against raw wire JSON.
+pub fn dispatch_connect_udp(
+    raw_connect: str,
+    handler: (UdpSocket, Env, Context) -> Result<(), Error>,
+) -> worker_sys.DispatchOutcome {
+    let wire = std.json.decode<worker_sys.WireInboundConnect>(raw_connect) catch {
+        std.json.Bad { .. } => return wire_err_outcome(Error.Serialization { message: "invalid inbound connect JSON" })
+    }
+    if wire.protocol != "udp" {
+        return wire_err_outcome(Error.JsError { message: "expected UDP socket, got ${wire.protocol}" })
+    }
+    match handler(UdpSocket.from_id(wire.socket_id), Env.new(), Context.new()) {
+        .Ok(_) => .Ok { payload: "{\"ok\":true}" }
+        .Err(err) => wire_err_outcome(err)
+    }
+}
+
+/// Runs a Durable Object `fetch` handler against raw wire JSON.
+pub fn dispatch_durable_fetch(
+    raw_req: str,
+    handler: (DurableState, Env, move Request) -> Result<Response, Error>,
+) -> worker_sys.DispatchOutcome {
+    let wire = std.json.decode<worker_sys.WireInboundDoFetch>(raw_req) catch {
+        std.json.Bad { .. } => return wire_err_outcome(Error.Serialization { message: "invalid inbound DO fetch JSON" })
+    }
+    let name: Option<str> = if wire.has_name { .Some(wire.object_name.clone()) } else { .None }
+    let state = DurableState.new(wire.object_id, name)
+    let req = Request.from_wire(wire.request) catch { err => return wire_err_outcome(err) }
+    match handler(state, Env.new(), move req) {
+        .Ok(res) => .Ok { payload: std.json.encode<worker_sys.WireFetchResp>(res.to_wire()) }
+        .Err(err) => wire_err_outcome(err)
+    }
+}
+
+/// Runs a Durable Object `alarm` handler against raw wire JSON.
+pub fn dispatch_durable_alarm(
+    raw_obj: str,
+    handler: (DurableState, Env) -> Result<Response, Error>,
+) -> worker_sys.DispatchOutcome {
+    let wire = std.json.decode<worker_sys.WireName>(raw_obj) catch {
+        std.json.Bad { .. } => return wire_err_outcome(Error.Serialization { message: "invalid inbound DO alarm JSON" })
+    }
+    match handler(DurableState.new(wire.name, .None), Env.new()) {
+        .Ok(res) => .Ok { payload: std.json.encode<worker_sys.WireFetchResp>(res.to_wire()) }
+        .Err(err) => wire_err_outcome(err)
+    }
+}
+
+/// Runs a Durable Object hibernatable `webSocketMessage` handler against raw wire JSON.
+pub fn dispatch_durable_ws_message(
+    raw_msg: str,
+    handler: (DurableState, Env, WebSocket, WebSocketIncomingMessage) -> Result<(), Error>,
+) -> worker_sys.DispatchOutcome {
+    let wire = std.json.decode<worker_sys.WireInboundDoWsMsg>(raw_msg) catch {
+        std.json.Bad { .. } => return wire_err_outcome(Error.Serialization { message: "invalid inbound DO WS message JSON" })
+    }
+    let msg: WebSocketIncomingMessage = if wire.is_binary {
+        let data = worker_sys.decode_b64(wire.bytes_b64) catch {
+            std.Malformed => return wire_err_outcome(Error.BadEncoding)
+        }
+        .Binary { data }
+    } else {
+        .Text { text: wire.text }
+    }
+    match handler(DurableState.new(wire.object_id, .None), Env.new(), WebSocket.from_id(wire.ws_id), msg) {
+        .Ok(_) => .Ok { payload: "{\"ok\":true}" }
+        .Err(err) => wire_err_outcome(err)
+    }
+}
+
+/// Runs a Durable Object hibernatable `webSocketClose` handler against raw wire JSON.
+pub fn dispatch_durable_ws_close(
+    raw_close: str,
+    handler: (DurableState, Env, WebSocket, u16, str, bool) -> Result<(), Error>,
+) -> worker_sys.DispatchOutcome {
+    let wire = std.json.decode<worker_sys.WireInboundDoWsClose>(raw_close) catch {
+        std.json.Bad { .. } => return wire_err_outcome(Error.Serialization { message: "invalid inbound DO WS close JSON" })
+    }
+    match handler(
+        DurableState.new(wire.object_id, .None),
+        Env.new(),
+        WebSocket.from_id(wire.ws_id),
+        wire.code,
+        wire.reason,
+        wire.was_clean,
+    ) {
+        .Ok(_) => .Ok { payload: "{\"ok\":true}" }
+        .Err(err) => wire_err_outcome(err)
+    }
+}

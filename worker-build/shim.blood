@@ -1,0 +1,198 @@
+/// Generates Cloudflare Workers ESM shims (`build/index.js`, `build/worker/shim.mjs`,
+/// `build/package.json`) directly from inspected WebAssembly binary exports.
+namespace worker_build
+
+/// Detected Durable Object class exports discovered in a compiled `.wasm` binary.
+@derive(Eq, Show)
+pub struct DetectedDurableObject {
+    pub class_name: str
+    pub has_fetch: bool = false
+    pub has_alarm: bool = false
+    pub has_ws_message: bool = false
+    pub has_ws_close: bool = false
+}
+
+/// Summary of Worker entrypoints discovered from a `.wasm` binary's Export Section.
+@derive(Eq, Show)
+pub struct DetectedEntrypoints {
+    pub has_fetch: bool = false
+    pub has_scheduled: bool = false
+    pub has_queue: bool = false
+    pub has_email: bool = false
+    pub has_connect_tcp: bool = false
+    pub has_connect_udp: bool = false
+    pub rpc_methods: Vec<str> = []
+    pub durable_objects: Vec<DetectedDurableObject> = []
+}
+
+priv fn upsert_do(mut list: Vec<DetectedDurableObject>, class_name: str, method: str) {
+    for i in 0u64..list.len() {
+        if list[i].class_name == class_name {
+            if method == "fetch" { list[i].has_fetch = true }
+            if method == "alarm" { list[i].has_alarm = true }
+            if method == "ws_message" { list[i].has_ws_message = true }
+            if method == "ws_close" { list[i].has_ws_close = true }
+            return
+        }
+    }
+    let item = DetectedDurableObject {
+        class_name: class_name.clone()
+        has_fetch: method == "fetch"
+        has_alarm: method == "alarm"
+        has_ws_message: method == "ws_message"
+        has_ws_close: method == "ws_close"
+    }
+    list.push(item)
+}
+
+priv fn parse_do_export(name: str, mut list: Vec<DetectedDurableObject>) {
+    if !name.starts_with("wb_do_") { return }
+    let rest = name[6u64..name.len()].clone()
+    let suffixes = ["_ws_message", "_ws_close", "_fetch", "_alarm"]
+    for suf in suffixes {
+        if rest.ends_with(suf) && rest.len() > suf.len() {
+            let class_name = rest[0u64..rest.len() - suf.len()].clone()
+            let method = suf[1u64..suf.len()].clone()
+            upsert_do(mut list, class_name, method)
+            return
+        }
+    }
+}
+
+/// Inspects parsed Wasm function exports and classifies Worker handlers, RPC methods, and Durable Objects.
+pub fn detect_entrypoints(exports: Vec<WasmExport>) -> DetectedEntrypoints {
+    let ep = DetectedEntrypoints {}
+    for ex in exports {
+        if ex.kind != .Func { continue }
+        let n = ex.name.clone()
+        if n == "wb_fetch" { ep.has_fetch = true }
+        else if n == "wb_scheduled" { ep.has_scheduled = true }
+        else if n == "wb_queue" { ep.has_queue = true }
+        else if n == "wb_email" { ep.has_email = true }
+        else if n == "wb_connect" { ep.has_connect_tcp = true }
+        else if n == "wb_connect_udp" { ep.has_connect_udp = true }
+        else if n.starts_with("wb_rpc_") && n.len() > 7u64 {
+            ep.rpc_methods.push(n[7u64..n.len()].clone())
+        } else if n.starts_with("wb_do_") {
+            parse_do_export(n, mut ep.durable_objects)
+        }
+    }
+    ep
+}
+
+priv fn emit_connect_handler(ep: DetectedEntrypoints, mut out: str) {
+    if ep.has_connect_tcp && ep.has_connect_udp {
+        out.push("Entrypoint.prototype.connect = function connect(socket) {\n")
+        out.push("  if (socket.protocol === \"udp\") {\n")
+        out.push("    return runtime.invokeExport(\"wb_connect_udp\", { socket_id: \"udp-0\", protocol: \"udp\" }, this.env, this.ctx);\n")
+        out.push("  }\n")
+        out.push("  return runtime.invokeExport(\"wb_connect\", { socket_id: \"tcp-0\", protocol: \"tcp\" }, this.env, this.ctx);\n")
+        out.push("};\n")
+    } else if ep.has_connect_tcp {
+        out.push("Entrypoint.prototype.connect = function connect(socket) {\n")
+        out.push("  if (socket.protocol === \"udp\") {\n")
+        out.push("    throw new TypeError(\"No UDP connect handler is defined\");\n")
+        out.push("  }\n")
+        out.push("  return runtime.invokeExport(\"wb_connect\", { socket_id: \"tcp-0\", protocol: \"tcp\" }, this.env, this.ctx);\n")
+        out.push("};\n")
+    } else if ep.has_connect_udp {
+        out.push("Entrypoint.prototype.connect = function connect(socket) {\n")
+        out.push("  if (socket.protocol === \"udp\") {\n")
+        out.push("    return runtime.invokeExport(\"wb_connect_udp\", { socket_id: \"udp-0\", protocol: \"udp\" }, this.env, this.ctx);\n")
+        out.push("  }\n")
+        out.push("  throw new TypeError(\"No TCP connect handler is defined\");\n")
+        out.push("};\n")
+    }
+}
+
+priv fn emit_durable_object_class(d: DetectedDurableObject, mut out: str) {
+    out.push("\nexport class ${d.class_name} extends DurableObject {\n")
+    out.push("  constructor(ctx, env) {\n")
+    out.push("    super(ctx, env);\n")
+    out.push("    this._ctx = ctx;\n")
+    out.push("    this._env = env;\n")
+    out.push("  }\n")
+    if d.has_fetch {
+        out.push("  fetch(request) {\n")
+        out.push("    return runtime.durableFetch(\"wb_do_${d.class_name}_fetch\", this._ctx, this._env, request);\n")
+        out.push("  }\n")
+    }
+    if d.has_alarm {
+        out.push("  alarm() {\n")
+        out.push("    return runtime.durableAlarm(\"wb_do_${d.class_name}_alarm\", this._ctx, this._env);\n")
+        out.push("  }\n")
+    }
+    if d.has_ws_message {
+        out.push("  webSocketMessage(ws, message) {\n")
+        out.push("    const isBinary = typeof message !== \"string\";\n")
+        out.push("    return runtime.invokeExport(\"wb_do_${d.class_name}_ws_message\", { object_id: this._ctx.id.toString(), ws_id: \"ws\", is_binary: isBinary, text: isBinary ? \"\" : message, bytes_b64: \"\" }, this._env, null, { doState: this._ctx });\n")
+        out.push("  }\n")
+    }
+    if d.has_ws_close {
+        out.push("  webSocketClose(ws, code, reason, wasClean) {\n")
+        out.push("    return runtime.invokeExport(\"wb_do_${d.class_name}_ws_close\", { object_id: this._ctx.id.toString(), ws_id: \"ws\", code, reason, was_clean: Boolean(wasClean) }, this._env, null, { doState: this._ctx });\n")
+        out.push("  }\n")
+    }
+    out.push("}\n")
+}
+
+/// Generates `build/index.js` matching `workers-rs/worker-build/src/js/shim.js`.
+pub fn generate_index_js(ep: DetectedEntrypoints, run_to_completion: bool = false) -> str {
+    let has_dos = !ep.durable_objects.is_empty()
+    let out = if has_dos {
+        "import { WorkerEntrypoint, DurableObject } from \"cloudflare:workers\";\n"
+    } else {
+        "import { WorkerEntrypoint } from \"cloudflare:workers\";\n"
+    }
+    out.push("import { runtime } from \"./index_bg.js\";\n\n")
+    out.push("class Entrypoint extends WorkerEntrypoint {}\n\n")
+    if ep.has_fetch {
+        if run_to_completion {
+            out.push("Entrypoint.prototype.fetch = async function fetch(request) {\n")
+            out.push("  const response = runtime.fetch(request, this.env, this.ctx);\n")
+            out.push("  this.ctx.waitUntil(response);\n")
+            out.push("  return response;\n")
+            out.push("};\n")
+        } else {
+            out.push("Entrypoint.prototype.fetch = function fetch(request) {\n")
+            out.push("  return runtime.fetch(request, this.env, this.ctx);\n")
+            out.push("};\n")
+        }
+    }
+    if ep.has_scheduled {
+        out.push("Entrypoint.prototype.scheduled = function scheduled(event) {\n")
+        out.push("  return runtime.scheduled(event, this.env, this.ctx);\n")
+        out.push("};\n")
+    }
+    if ep.has_queue {
+        out.push("Entrypoint.prototype.queue = function queue(batch) {\n")
+        out.push("  return runtime.queue(batch, this.env, this.ctx);\n")
+        out.push("};\n")
+    }
+    if ep.has_email {
+        out.push("Entrypoint.prototype.email = function email(message) {\n")
+        out.push("  return runtime.email(message, this.env, this.ctx);\n")
+        out.push("};\n")
+    }
+    emit_connect_handler(ep, mut out)
+    for rpc in ep.rpc_methods {
+        out.push("Entrypoint.prototype.${rpc} = function ${rpc}(...args) {\n")
+        out.push("  return runtime.invokeExport(\"wb_rpc_${rpc}\", args, this.env, this.ctx);\n")
+        out.push("};\n")
+    }
+    out.push("\nexport default Entrypoint;\n")
+    for d in ep.durable_objects {
+        emit_durable_object_class(d, mut out)
+    }
+    out
+}
+
+/// Generates the backwards-compatible `build/worker/shim.mjs` re-export alias.
+pub fn generate_worker_shim_mjs() -> str {
+    "// Use index.js directly; this alias preserves compatibility with legacy shim.mjs.\nexport * from \"../index.js\";\nexport { default } from \"../index.js\";\n"
+}
+
+/// Generates `build/package.json` for Wrangler / Miniflare ES module resolution.
+pub fn generate_package_json(pkg_name: str) -> str {
+    "{\n  \"name\": ${std.json.encode<str>(pkg_name)},\n  \"type\": \"module\",\n  \"main\": \"index.js\",\n  \"files\": [\n    \"index_bg.wasm\",\n    \"index.js\",\n    \"index_bg.js\",\n    \"worker/shim.mjs\"\n  ],\n  \"sideEffects\": [\n    \"./index.js\",\n    \"./index_bg.js\"\n  ]\n}\n"
+}

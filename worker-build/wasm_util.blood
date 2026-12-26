@@ -1,0 +1,155 @@
+/// Pure Blood WebAssembly binary reader/writer (LEB128, names, and Export Section parser).
+namespace worker_build
+
+/// Error raised while reading or rewriting a `.wasm` binary.
+@derive(Eq, Show)
+pub struct WasmError {
+    pub message: str
+}
+
+/// Kind of entity exported by a WebAssembly module (Section 7).
+@derive(Copy, Eq, Show)
+pub enum ExportKind {
+    Func
+    Table
+    Memory
+    Global
+}
+
+/// One entry from a WebAssembly module's Export Section (ID 7).
+@derive(Eq, Show)
+pub struct WasmExport {
+    pub name: str
+    pub kind: ExportKind
+    pub index: u32
+}
+
+/// Validates the 8-byte WebAssembly binary magic + version header (`\0asm\x01\0\0\0`).
+pub fn ensure_wasm_header(bytes: [u8], mut pos: u64) fails { WasmError } {
+    if bytes.len() < 8u64 {
+        fail WasmError { message: "invalid wasm binary: shorter than 8-byte header" }
+    }
+    let ok = bytes[0] == 0u8 && bytes[1] == 'a' && bytes[2] == 's' && bytes[3] == 'm'
+        && bytes[4] == 1u8 && bytes[5] == 0u8 && bytes[6] == 0u8 && bytes[7] == 0u8
+    if !ok {
+        fail WasmError { message: "invalid wasm binary header" }
+    }
+    pos = 8u64
+}
+
+/// Decodes an unsigned 32-bit LEB128 integer at `pos`.
+pub fn read_u32_leb128(bytes: [u8], mut pos: u64) -> u32 fails { WasmError } {
+    let result = 0u32
+    let shift = 0u32
+    while true {
+        if pos >= bytes.len() {
+            fail WasmError { message: "unexpected EOF while reading u32 LEB128" }
+        }
+        let byte = bytes[pos]
+        pos += 1u64
+        let low = (byte & 0x7Fu8).to_u32()
+        if shift == 28u32 && low > 0x0Fu32 {
+            fail WasmError { message: "u32 LEB128 overflow" }
+        }
+        result = result | (low << shift)
+        if (byte & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u32
+        if shift >= 35u32 {
+            fail WasmError { message: "u32 LEB128 exceeds 5 bytes" }
+        }
+    }
+    result
+}
+
+/// Appends an unsigned 32-bit LEB128 integer to `out`.
+pub fn append_u32_leb128(mut out: Vec<u8>, value: u32) {
+    let v = value
+    while true {
+        let byte = (v & 0x7Fu32).to_u8()
+        v = v >> 7u32
+        if v == 0u32 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// Reads a length-prefixed UTF-8 WebAssembly name bounded by `limit`.
+pub fn read_wasm_name(bytes: [u8], mut pos: u64, limit: u64) -> str fails { WasmError } {
+    let len = read_u32_leb128(bytes, mut pos)?.to_u64()
+    if pos > limit || len > limit - pos {
+        fail WasmError { message: "wasm name extends past section boundary" }
+    }
+    let slice = bytes[pos..pos + len]
+    pos += len
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed => fail WasmError { message: "invalid UTF-8 in wasm name" }
+    }
+}
+
+/// Appends a length-prefixed UTF-8 WebAssembly name to `out`.
+pub fn append_wasm_name(mut out: Vec<u8>, name: str) {
+    let raw = std.bytes.of_str(name)
+    append_u32_leb128(mut out, raw.len().to_u32())
+    for b in raw { out.push(b) }
+}
+
+/// Parsed header bounds of one WebAssembly binary section.
+@derive(Copy, Eq, Show)
+pub struct WasmSectionHeader {
+    pub id: u8
+    pub start: u64
+    pub payload_start: u64
+    pub end: u64
+}
+
+/// Reads the next WebAssembly section header at `pos` and advances `pos` to `payload_start`.
+pub fn read_section_header(bytes: [u8], mut pos: u64) -> WasmSectionHeader fails { WasmError } {
+    let start = pos
+    let id = bytes[pos]
+    pos += 1u64
+    let section_len = read_u32_leb128(bytes, mut pos)?.to_u64()
+    if section_len > bytes.len() - pos {
+        fail WasmError { message: "invalid wasm section length" }
+    }
+    WasmSectionHeader { id, start, payload_start: pos, end: pos + section_len }
+}
+
+/// Parses all exports from a WebAssembly binary's Export Section (section ID 7).
+pub fn parse_wasm_exports(bytes: [u8]) -> Vec<WasmExport> fails { WasmError } {
+    let pos = 0u64
+    ensure_wasm_header(bytes, mut pos)?
+    let out: Vec<WasmExport> = []
+    while pos < bytes.len() {
+        let sec = read_section_header(bytes, mut pos)?
+        if sec.id == 7u8 {
+            let count = read_u32_leb128(bytes, mut pos)?.to_u64()
+            for _ in 0u64..count {
+                let name = read_wasm_name(bytes, mut pos, sec.end)?
+                if pos >= sec.end {
+                    fail WasmError { message: "truncated wasm export entry" }
+                }
+                let kind_byte = bytes[pos]
+                pos += 1u64
+                let kind: ExportKind = if kind_byte == 0u8 {
+                    .Func
+                } else if kind_byte == 1u8 {
+                    .Table
+                } else if kind_byte == 2u8 {
+                    .Memory
+                } else if kind_byte == 3u8 {
+                    .Global
+                } else {
+                    fail WasmError { message: "unknown wasm export kind ${kind_byte}" }
+                }
+                let index = read_u32_leb128(bytes, mut pos)?
+                out.push(WasmExport { name, kind, index })
+            }
+        }
+        pos = sec.end
+    }
+    out
+}

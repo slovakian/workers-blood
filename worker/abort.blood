@@ -1,0 +1,57 @@
+/// Cancellation primitives (`AbortController` and `AbortSignal`) ported from `workers-rs/worker/src/abort.rs`.
+namespace worker
+
+/// Immutable view of a cancellation signal attached to outbound `Fetch` or `Request`.
+@derive(Eq, Show)
+pub struct AbortSignal {
+    priv is_aborted: bool = false
+    priv abort_reason: Option<str> = .None
+}
+
+/// Controller that produces and cancels an `AbortSignal`.
+@derive(Eq, Show)
+pub struct AbortController {
+    priv signal_state: AbortSignal = AbortSignal {}
+}
+
+/// Creates a new non-aborted `AbortController`.
+pub fn AbortController.new() -> AbortController {
+    AbortController { signal_state: AbortSignal {} }
+}
+
+/// Returns a snapshot of the controller's current `AbortSignal`.
+pub fn AbortController.signal(c: AbortController) -> AbortSignal {
+    c.signal_state.clone()
+}
+
+/// Aborts the controller with the default `"AbortError"` reason.
+pub fn AbortController.abort(mut c: AbortController) {
+    c.signal_state.is_aborted = true
+    c.signal_state.abort_reason = .Some("AbortError")
+}
+
+/// Aborts the controller with a custom reason string.
+pub fn AbortController.abort_with_reason(mut c: AbortController, reason: str) {
+    c.signal_state.is_aborted = true
+    c.signal_state.abort_reason = .Some(reason.clone())
+}
+
+/// Constructs an already-aborted `AbortSignal`.
+pub fn AbortSignal.aborted_default() -> AbortSignal {
+    AbortSignal { is_aborted: true, abort_reason: .Some("AbortError") }
+}
+
+/// Constructs an already-aborted `AbortSignal` with a custom reason.
+pub fn AbortSignal.aborted_with_reason(reason: str) -> AbortSignal {
+    AbortSignal { is_aborted: true, abort_reason: .Some(reason.clone()) }
+}
+
+/// Returns `true` if this signal has been aborted.
+pub fn AbortSignal.aborted(s: AbortSignal) -> bool {
+    s.is_aborted
+}
+
+/// Returns the abort reason if this signal was aborted.
+pub fn AbortSignal.reason(s: AbortSignal) -> Option<str> {
+    s.abort_reason.clone()
+}

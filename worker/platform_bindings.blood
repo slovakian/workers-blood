@@ -1,0 +1,405 @@
+/// Scheduled Cron triggers, Email Workers, Workers AI, Analytics Engine,
+/// Rate Limiter, Secrets Store, and Custom Observability Trace Spans.
+namespace worker
+
+// ── Scheduled Cron Triggers ─────────────────────────────────────────────────
+
+/// Event payload delivered to a `scheduled` Cron Trigger handler.
+@derive(Eq, Show)
+pub struct ScheduledEvent {
+    pub cron: str
+    pub event_type: str
+    pub scheduled_time: u64
+}
+
+/// Builds a `ScheduledEvent` from a wire payload.
+pub fn ScheduledEvent.from_wire(w: worker_sys.WireInboundScheduled) -> ScheduledEvent {
+    ScheduledEvent {
+        cron: w.cron.clone()
+        event_type: w.event_type.clone()
+        scheduled_time: w.scheduled_time
+    }
+}
+
+/// Context passed to a `scheduled` Cron Trigger handler.
+@derive(Copy, Eq, Show)
+pub struct ScheduleContext {
+    priv tag: u32 = 0u32
+}
+
+/// Registers background work with `ctx.waitUntil(...)` during a cron run.
+pub fn ScheduleContext.wait_until(_ctx: ScheduleContext, label: str) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireWaitUntilReq, worker_sys.WireAck>(
+        worker_sys.OP_CTX_WAIT_UNTIL,
+        worker_sys.WireWaitUntilReq { label: label.clone() },
+    )?
+}
+
+// ── Email Workers (`SendEmail`, `EmailMessage`, `ForwardableEmailMessage`) ──
+
+/// Outbound email message passed to `SendEmail.send`.
+@derive(Eq, Show)
+pub struct EmailMessage {
+    pub from: str
+    pub to: Vec<str>
+    pub subject: str = ""
+    pub raw_mime: str = ""
+    pub text: str = ""
+    pub html: str = ""
+}
+
+/// Receipt returned by `SendEmail.send`.
+@derive(Eq, Show)
+pub struct EmailSendResult {
+    pub message_id: str
+}
+
+/// Handle to a `[[send_email]]` Worker binding.
+@derive(Eq, Show)
+pub struct SendEmail {
+    priv binding: str
+}
+
+/// Creates a `SendEmail` handle for `binding`.
+pub fn SendEmail.new(binding: str) -> SendEmail { SendEmail { binding: binding.clone() } }
+
+/// Sends an outbound `EmailMessage` via Cloudflare Email Routing.
+pub fn SendEmail.send(e: SendEmail, msg: EmailMessage) -> EmailSendResult needs { worker_sys.Host } fails { Error } {
+    if msg.from.is_empty() || msg.to.is_empty() {
+        fail Error.EmailRecipientNotAllowed { message: "email requires non-empty `from` and `to`" }
+    }
+    let w = host_call<worker_sys.WireEmailSendReq, worker_sys.WireEmailSendResp>(
+        worker_sys.OP_EMAIL_SEND,
+        worker_sys.WireEmailSendReq {
+            binding: e.binding.clone()
+            from: msg.from.clone()
+            to: msg.to.clone()
+            subject: msg.subject.clone()
+            raw_mime: msg.raw_mime.clone()
+            text: msg.text.clone()
+            html: msg.html.clone()
+        },
+    )?
+    EmailSendResult { message_id: w.message_id }
+}
+
+/// Inbound email delivered to an Email Worker `email` handler.
+@derive(Eq, Show)
+pub struct ForwardableEmailMessage {
+    pub message_id: str
+    pub from: str
+    pub to: str
+    pub headers: Headers
+    pub raw_bytes: Vec<u8>
+    pub raw_size: u64
+}
+
+/// Builds a `ForwardableEmailMessage` from a wire envelope.
+pub fn ForwardableEmailMessage.from_wire(w: worker_sys.WireInboundEmail) -> ForwardableEmailMessage fails { Error } {
+    let raw = worker_sys.decode_b64(w.raw_b64) catch {
+        std.Malformed => fail Error.BadEncoding
+    }
+    ForwardableEmailMessage {
+        message_id: w.message_id.clone()
+        from: w.from.clone()
+        to: w.to.clone()
+        headers: Headers.from_wire(w.headers)
+        raw_bytes: raw
+        raw_size: w.raw_size
+    }
+}
+
+/// Forwards the inbound email to a verified destination address.
+pub fn ForwardableEmailMessage.forward(msg: ForwardableEmailMessage, destination: str, headers: Option<Headers> = .None) needs { worker_sys.Host } fails { Error } {
+    let hdrs = match headers {
+        .Some(h) => h.to_wire()
+        .None => []
+    }
+    let _ = host_call<worker_sys.WireEmailActionReq, worker_sys.WireAck>(
+        worker_sys.OP_EMAIL_FORWARD,
+        worker_sys.WireEmailActionReq {
+            message_id: msg.message_id.clone()
+            destination: destination.clone()
+            headers: hdrs
+        },
+    )?
+}
+
+/// Replies to the inbound email with a raw MIME reply message.
+pub fn ForwardableEmailMessage.reply(msg: ForwardableEmailMessage, raw_mime: str) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireEmailActionReq, worker_sys.WireAck>(
+        worker_sys.OP_EMAIL_REPLY,
+        worker_sys.WireEmailActionReq { message_id: msg.message_id.clone(), raw_mime: raw_mime.clone() },
+    )?
+}
+
+/// Rejects the inbound email with an SMTP rejection `reason`.
+pub fn ForwardableEmailMessage.set_reject(msg: ForwardableEmailMessage, reason: str) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireEmailActionReq, worker_sys.WireAck>(
+        worker_sys.OP_EMAIL_REJECT,
+        worker_sys.WireEmailActionReq { message_id: msg.message_id.clone(), reason: reason.clone() },
+    )?
+}
+
+// ── Workers AI, Analytics Engine, Rate Limiter, Secrets Store ───────────────
+
+/// Handle to a Workers AI binding (`env.ai("AI")`).
+@derive(Eq, Show)
+pub struct Ai {
+    priv binding: str
+}
+
+/// Creates an `Ai` handle for `binding`.
+pub fn Ai.new(binding: str) -> Ai { Ai { binding: binding.clone() } }
+
+/// Runs a Workers AI model with JSON-encoded input `In` and decodes response `Out`.
+pub fn Ai.run<In: std.Json, Out: std.Json>(ai: Ai, model: str, input: In) -> Out needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireAiReq, worker_sys.WireAiResp>(
+        worker_sys.OP_AI_RUN,
+        worker_sys.WireAiReq {
+            binding: ai.binding.clone()
+            model: model.clone()
+            input_json: std.json.encode<In>(input)
+        },
+    )?
+    std.json.decode<Out>(w.output_json) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode Workers AI response" }
+    }
+}
+
+/// Runs a Workers AI model returning raw binary output (e.g. image/audio generation).
+pub fn Ai.run_bytes<In: std.Json>(ai: Ai, model: str, input: In) -> Vec<u8> needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireAiReq, worker_sys.WireAiResp>(
+        worker_sys.OP_AI_RUN,
+        worker_sys.WireAiReq {
+            binding: ai.binding.clone()
+            model: model.clone()
+            input_json: std.json.encode<In>(input)
+            raw_bytes: true
+        },
+    )?
+    worker_sys.decode_b64(w.bytes_b64) catch {
+        std.Malformed => fail Error.BadEncoding
+    }
+}
+
+/// Data point written to a Cloudflare Workers Analytics Engine dataset.
+@derive(Eq, Show)
+pub struct AnalyticsEngineDataPoint {
+    pub indexes: Vec<str> = []
+    pub doubles: Vec<f64> = []
+    pub blobs: Vec<Vec<u8>> = []
+}
+
+/// Creates an empty `AnalyticsEngineDataPoint`.
+pub fn AnalyticsEngineDataPoint.new() -> AnalyticsEngineDataPoint {
+    AnalyticsEngineDataPoint {}
+}
+
+/// Appends a UTF-8 blob value to `dp`.
+pub fn AnalyticsEngineDataPoint.add_blob_str(move dp: AnalyticsEngineDataPoint, value: str) -> AnalyticsEngineDataPoint {
+    dp.blobs.push(std.bytes.of_str(value))
+    dp
+}
+
+/// Appends a numeric double value to `dp`.
+pub fn AnalyticsEngineDataPoint.add_double(move dp: AnalyticsEngineDataPoint, value: f64) -> AnalyticsEngineDataPoint {
+    dp.doubles.push(value)
+    dp
+}
+
+/// Sets the sampling index key(s) on `dp`.
+pub fn AnalyticsEngineDataPoint.with_indexes(move dp: AnalyticsEngineDataPoint, move indexes: Vec<str>) -> AnalyticsEngineDataPoint {
+    dp.indexes = move indexes
+    dp
+}
+
+/// Handle to a Workers Analytics Engine dataset binding.
+@derive(Eq, Show)
+pub struct AnalyticsEngineDataset {
+    priv binding: str
+}
+
+/// Creates an `AnalyticsEngineDataset` handle for `binding`.
+pub fn AnalyticsEngineDataset.new(binding: str) -> AnalyticsEngineDataset {
+    AnalyticsEngineDataset { binding: binding.clone() }
+}
+
+/// Writes `point` to the Analytics Engine dataset (non-blocking fire-and-forget).
+pub fn AnalyticsEngineDataset.write_data_point(ds: AnalyticsEngineDataset, point: AnalyticsEngineDataPoint) needs { worker_sys.Host } fails { Error } {
+    let blobs_b64: Vec<str> = []
+    for b in point.blobs { blobs_b64.push(worker_sys.encode_b64(b.view_of())) }
+    let _ = host_call<worker_sys.WireAnalyticsReq, worker_sys.WireAck>(
+        worker_sys.OP_ANALYTICS_WRITE,
+        worker_sys.WireAnalyticsReq {
+            binding: ds.binding.clone()
+            indexes: point.indexes.clone()
+            doubles: point.doubles.clone()
+            blobs_b64
+        },
+    )?
+}
+
+/// Outcome of a Cloudflare Workers Rate Limiter check.
+@derive(Copy, Eq, Show)
+pub struct RateLimitOutcome {
+    pub success: bool
+}
+
+/// Handle to a Workers Rate Limiting binding.
+@derive(Eq, Show)
+pub struct RateLimiter {
+    priv binding: str
+}
+
+/// Creates a `RateLimiter` handle for `binding`.
+pub fn RateLimiter.new(binding: str) -> RateLimiter { RateLimiter { binding: binding.clone() } }
+
+/// Checks and increments the rate limit counter for `key`.
+pub fn RateLimiter.limit(rl: RateLimiter, key: str) -> RateLimitOutcome needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireRateLimitReq, worker_sys.WireRateLimitResp>(
+        worker_sys.OP_RATE_LIMIT,
+        worker_sys.WireRateLimitReq { binding: rl.binding.clone(), key: key.clone() },
+    )?
+    RateLimitOutcome { success: w.success }
+}
+
+/// Handle to a Cloudflare Secrets Store secret binding.
+@derive(Eq, Show)
+pub struct SecretStore {
+    priv binding: str
+}
+
+/// Creates a `SecretStore` handle for `binding`.
+pub fn SecretStore.new(binding: str) -> SecretStore { SecretStore { binding: binding.clone() } }
+
+/// Fetches the secret value from the Cloudflare Secrets Store.
+pub fn SecretStore.get(ss: SecretStore) -> Option<str> needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireName, worker_sys.WireOptStr>(
+        worker_sys.OP_SECRET_STORE_GET,
+        worker_sys.WireName { name: ss.binding.clone() },
+    )?
+    if w.found { .Some(w.value) } else { .None }
+}
+
+// ── Observability Custom Trace Spans (`cloudflare:workers` tracing) ─────────
+
+/// Trace span completion status.
+@derive(Eq, Show)
+pub enum SpanStatus {
+    Unset
+    Ok
+    Error { message: Option<str> }
+}
+
+/// Typed attribute value attached to an observability `Span`.
+@derive(Eq, Show)
+pub enum AttributeValue {
+    Str { value: str }
+    Int { value: i64 }
+    Float { value: f64 }
+    Bool { value: bool }
+}
+
+/// OpenTelemetry-compatible trace/span identifiers.
+@derive(Eq, Show)
+pub struct SpanContext {
+    pub trace_id: str
+    pub span_id: str
+}
+
+/// Active Cloudflare Workers observability custom trace span.
+@derive(Eq, Show)
+pub struct Span {
+    priv id: u64
+    priv ctx: SpanContext
+    priv is_traced_flag: bool
+}
+
+/// Starts a new observability span named `name` (optionally nested under `parent_id`).
+pub fn start_span(name: str, parent_id: u64 = 0u64) -> Span needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireSpanStartReq, worker_sys.WireSpanStartResp>(
+        worker_sys.OP_SPAN_START,
+        worker_sys.WireSpanStartReq { name: name.clone(), parent_id },
+    )?
+    Span {
+        id: w.span_id
+        ctx: SpanContext { trace_id: w.trace_id, span_id: w.span_hex }
+        is_traced_flag: w.traced
+    }
+}
+
+/// Returns the numeric host ID of `span` (for passing as `parent_id` to child spans).
+pub fn Span.id(span: Span) -> u64 { span.id }
+
+/// Returns the OpenTelemetry `SpanContext`.
+pub fn Span.span_context(span: Span) -> SpanContext { span.ctx.clone() }
+
+/// Returns `true` if tracing is actively recording this span.
+pub fn Span.is_traced(span: Span) -> bool { span.is_traced_flag }
+
+/// Sets a typed attribute on `span`.
+pub fn Span.set_attribute(span: Span, key: str, value: AttributeValue) needs { worker_sys.Host } fails { Error } {
+    let req = match value {
+        .Str { value: s } => worker_sys.WireSpanAttrReq { span_id: span.id, key: key.clone(), value_kind: "str", str_value: s.clone() }
+        .Int { value: n } => worker_sys.WireSpanAttrReq { span_id: span.id, key: key.clone(), value_kind: "int", int_value: n }
+        .Float { value: f } => worker_sys.WireSpanAttrReq { span_id: span.id, key: key.clone(), value_kind: "float", float_value: f }
+        .Bool { value: b } => worker_sys.WireSpanAttrReq { span_id: span.id, key: key.clone(), value_kind: "bool", bool_value: b }
+    }
+    let _ = host_call<worker_sys.WireSpanAttrReq, worker_sys.WireAck>(worker_sys.OP_SPAN_SET_ATTR, req)?
+}
+
+/// Sets the completion status of `span`.
+pub fn Span.set_status(span: Span, status: SpanStatus) needs { worker_sys.Host } fails { Error } {
+    let (st, msg) = match status {
+        .Unset => ("unset", "")
+        .Ok => ("ok", "")
+        .Error { message } => ("error", message.clone() ?? "")
+    }
+    let _ = host_call<worker_sys.WireSpanStatusReq, worker_sys.WireAck>(
+        worker_sys.OP_SPAN_SET_STATUS,
+        worker_sys.WireSpanStatusReq { span_id: span.id, status: st, message: msg },
+    )?
+}
+
+/// Records an exception message on `span`.
+pub fn Span.record_exception(span: Span, message: str) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireSpanStatusReq, worker_sys.WireAck>(
+        worker_sys.OP_SPAN_RECORD_EXCEPTION,
+        worker_sys.WireSpanStatusReq { span_id: span.id, status: "exception", message: message.clone() },
+    )?
+}
+
+/// Renames `span`.
+pub fn Span.update_name(span: Span, name: str) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireSpanNameReq, worker_sys.WireAck>(
+        worker_sys.OP_SPAN_UPDATE_NAME,
+        worker_sys.WireSpanNameReq { span_id: span.id, name: name.clone() },
+    )?
+}
+
+/// Ends and flushes `span`.
+pub fn Span.end(span: Span) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireSpanEndReq, worker_sys.WireAck>(
+        worker_sys.OP_SPAN_END,
+        worker_sys.WireSpanEndReq { span_id: span.id },
+    )?
+}
+
+priv fn end_span_best_effort(span_id: u64) -> bool needs { worker_sys.Host } {
+    try {
+        let payload = std.json.encode<worker_sys.WireSpanEndReq>(worker_sys.WireSpanEndReq { span_id })
+        let _ = worker_sys.Host.call(worker_sys.OP_SPAN_END, payload)?
+        true
+    } catch {
+        worker_sys.HostError { .. } => false
+    }
+}
+
+/// Starts a span, executes `body(span)`, and guarantees `span.end()` runs on return or failure.
+pub fn enter_span<R>(name: str, body: (Span) -> R fails E) -> R needs { worker_sys.Host } fails { Error, E } {
+    let span = start_span(name)?
+    let sid = span.id
+    defer { let _ = end_span_best_effort(sid) }
+    body(span)?
+}

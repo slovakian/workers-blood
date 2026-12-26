@@ -1,0 +1,179 @@
+/// Case-insensitive HTTP `Headers` collection with Fetch-standard `get` joining
+/// and Cloudflare Workers' `get_all` multi-value access.
+namespace worker
+
+/// One stored header entry preserving normalized lowercase key and original value.
+@derive(Eq, Show)
+pub struct HeaderEntry {
+    pub name: str
+    pub value: str
+}
+
+/// HTTP Headers map preserving insertion order and multiple values per name (e.g. `set-cookie`).
+@derive(Eq, Show)
+pub struct Headers {
+    priv items: Vec<HeaderEntry> = []
+}
+
+/// Constructs an empty `Headers` collection.
+pub fn Headers.new() -> Headers {
+    Headers { items: [] }
+}
+
+priv fn is_valid_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '!' || b == '#' || b == '$'
+            || b == '%' || b == '&' || b == '\'' || b == '*' || b == '+' || b == '^'
+            || b == '`' || b == '|' || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates an RFC 7230 HTTP header name token (non-empty, visible ASCII tchar).
+priv fn validate_header_name(name: str) fails { Error } {
+    if !is_valid_header_name(name) {
+        fail Error.InvalidHeader { message: "invalid header name `${name}`" }
+    }
+}
+
+/// Validates an HTTP header value (rejects NUL, CR, LF).
+priv fn validate_header_value(value: str) fails { Error } {
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b == 0u8 || b == '\r' || b == '\n' {
+            fail Error.InvalidHeader { message: "header value contains forbidden control character" }
+        }
+    }
+}
+
+/// Returns `true` when there are no header entries.
+pub fn Headers.is_empty(h: Headers) -> bool {
+    h.items.is_empty()
+}
+
+/// Returns the number of stored header entries.
+pub fn Headers.len(h: Headers) -> u64 {
+    h.items.len()
+}
+
+/// Appends a header `(name, value)` without replacing existing entries of the same name.
+pub fn Headers.append(mut h: Headers, name: str, value: str) fails { Error } {
+    validate_header_name(name)?
+    validate_header_value(value)?
+    h.items.push(HeaderEntry { name: ascii_lower(name), value: value.trim() })
+}
+
+/// Replaces all existing entries for `name` with a single `(name, value)` entry.
+pub fn Headers.set(mut h: Headers, name: str, value: str) fails { Error } {
+    validate_header_name(name)?
+    validate_header_value(value)?
+    let lower = ascii_lower(name)
+    let kept: Vec<HeaderEntry> = []
+    let inserted = false
+    for entry in h.items {
+        if entry.name == lower {
+            if !inserted {
+                kept.push(HeaderEntry { name: lower.clone(), value: value.trim() })
+                inserted = true
+            }
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    if !inserted {
+        kept.push(HeaderEntry { name: lower, value: value.trim() })
+    }
+    h.items = move kept
+}
+
+/// Removes all entries matching `name`.
+pub fn Headers.delete(mut h: Headers, name: str) fails { Error } {
+    validate_header_name(name)?
+    let lower = ascii_lower(name)
+    let kept: Vec<HeaderEntry> = []
+    for entry in h.items {
+        if entry.name != lower {
+            kept.push(entry.clone())
+        }
+    }
+    h.items = move kept
+}
+
+/// Returns `true` if `h` contains at least one entry for `name`.
+pub fn Headers.has(h: Headers, name: str) -> bool fails { Error } {
+    validate_header_name(name)?
+    let lower = ascii_lower(name)
+    for entry in h.items {
+        if entry.name == lower { return true }
+    }
+    false
+}
+
+/// Returns all values for `name` joined by `", "` (per Fetch `Headers.get`), or `.None`.
+pub fn Headers.get(h: Headers, name: str) -> Option<str> fails { Error } {
+    let vals = h.get_all(name)?
+    if vals.is_empty() { return .None }
+    .Some(std.text.join(vals, ", "))
+}
+
+/// Returns every individual value stored for `name` (Cloudflare Workers `Headers.getAll`).
+pub fn Headers.get_all(h: Headers, name: str) -> Vec<str> fails { Error } {
+    validate_header_name(name)?
+    let lower = ascii_lower(name)
+    let out: Vec<str> = []
+    for entry in h.items {
+        if entry.name == lower {
+            out.push(entry.value.clone())
+        }
+    }
+    out
+}
+
+/// Returns a copy of all `(name, value)` entries in insertion order.
+pub fn Headers.entries(h: Headers) -> Vec<HeaderEntry> {
+    h.items.clone()
+}
+
+/// Returns all header names (preserving insertion order, deduplicated for combined view).
+pub fn Headers.keys(h: Headers) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in h.items {
+        out.push(entry.name.clone())
+    }
+    out
+}
+
+/// Returns all header values in insertion order.
+pub fn Headers.values(h: Headers) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in h.items {
+        out.push(entry.value.clone())
+    }
+    out
+}
+
+/// Converts `Headers` to `Vec<worker_sys.WirePair>` for host wire transport.
+pub fn Headers.to_wire(h: Headers) -> Vec<worker_sys.WirePair> {
+    let out: Vec<worker_sys.WirePair> = []
+    for entry in h.items {
+        out.push(worker_sys.WirePair { key: entry.name.clone(), value: entry.value.clone() })
+    }
+    out
+}
+
+/// Builds `Headers` from host wire pairs, skipping any malformed wire header names.
+pub fn Headers.from_wire(pairs: Vec<worker_sys.WirePair>) -> Headers {
+    let h = Headers.new()
+    for pair in pairs {
+        if is_valid_header_name(pair.key) {
+            h.items.push(HeaderEntry { name: ascii_lower(pair.key), value: pair.value.clone() })
+        }
+    }
+    h
+}

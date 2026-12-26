@@ -1,0 +1,263 @@
+/// Cloudflare D1 SQLite database bindings (`D1Database`, sessions, prepared statements, batch)
+/// ported from `workers-rs/worker/src/d1/`.
+namespace worker
+
+/// Handle to a Cloudflare D1 database binding.
+@derive(Eq, Show)
+pub struct D1Database {
+    priv binding: str
+}
+
+/// Creates a `D1Database` handle for `binding`.
+pub fn D1Database.new(binding: str) -> D1Database {
+    D1Database { binding: binding.clone() }
+}
+
+/// Session consistency constraint for D1 read replication.
+@derive(Copy, Eq, Show)
+pub enum D1SessionConstraint {
+    FirstPrimary
+    FirstUnconstrained
+}
+
+/// Scoped D1 read-replication session pinned to a bookmark or constraint.
+@derive(Eq, Show)
+pub struct D1DatabaseSession {
+    priv binding: str
+    priv session_token: str
+}
+
+/// Typed SQL parameter value bound to a `D1PreparedStatement`.
+@derive(Eq, Show)
+pub enum D1Value {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+    Blob { data: Vec<u8> }
+}
+
+/// Prepared SQL statement with bound parameter values.
+@derive(Eq, Show)
+pub struct D1PreparedStatement {
+    priv binding: str
+    priv session_token: str = ""
+    priv sql: str
+    priv params: Vec<D1Value> = []
+}
+
+/// Metadata returned with every D1 query result.
+@derive(Copy, Eq, Show)
+pub struct D1ResultMeta {
+    pub duration: f64 = 0.0
+    pub size_after: i64 = 0
+    pub rows_read: i64 = 0
+    pub rows_written: i64 = 0
+    pub last_row_id: i64 = 0
+    pub changed_db: bool = false
+    pub changes: i64 = 0
+}
+
+/// Result of `D1Database.exec`.
+@derive(Copy, Eq, Show)
+pub struct D1ExecResult {
+    pub count: u32
+    pub duration: f64
+}
+
+/// Result of a D1 statement execution (`all`, `run`, `batch`).
+@derive(Eq, Show)
+pub struct D1Result {
+    pub success: bool
+    pub error: Option<str>
+    pub results_json: str
+    pub meta: D1ResultMeta
+    pub bookmark: Option<str>
+}
+
+/// Decodes `res.results_json` into `Vec<T>`.
+pub fn D1Result.results<T: std.Json>(res: D1Result) -> Vec<T> fails { Error } {
+    if !res.success {
+        fail Error.D1 { message: res.error.clone() ?? "D1 query failed" }
+    }
+    std.json.decode<Vec<T>>(res.results_json) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode D1 results" }
+    }
+}
+
+priv fn encode_d1_param(v: D1Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Int { value } => "${value}"
+        .Float { value } => "${value}"
+        .Text { value } => std.json.encode<str>(value)
+        .Blob { data } => {
+            let b64 = worker_sys.encode_b64(data.view_of())
+            "{\"__d1_blob_b64\":${std.json.encode<str>(b64)}}"
+        }
+    }
+}
+
+priv fn encode_d1_params(params: Vec<D1Value>) -> str {
+    let parts: Vec<str> = []
+    for p in params { parts.push(encode_d1_param(p)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn d1_result_from_wire(w: worker_sys.WireD1Result) -> D1Result {
+    D1Result {
+        success: w.success
+        error: if w.error.is_empty() { .None } else { .Some(w.error.clone()) }
+        results_json: w.results_json.clone()
+        meta: D1ResultMeta {
+            duration: w.meta.duration
+            size_after: w.meta.size_after
+            rows_read: w.meta.rows_read
+            rows_written: w.meta.rows_written
+            last_row_id: w.meta.last_row_id
+            changed_db: w.meta.changed_db
+            changes: w.meta.changes
+        }
+        bookmark: if w.bookmark.is_empty() { .None } else { .Some(w.bookmark.clone()) }
+    }
+}
+
+/// Prepares a parameterized SQL query against `db`.
+pub fn D1Database.prepare(db: D1Database, sql: str) -> D1PreparedStatement {
+    D1PreparedStatement { binding: db.binding.clone(), sql: sql.clone() }
+}
+
+/// Executes raw SQL script statements (e.g. DDL migrations).
+pub fn D1Database.exec(db: D1Database, sql: str) -> D1ExecResult needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireD1ExecReq, worker_sys.WireD1ExecResp>(
+        worker_sys.OP_D1_EXEC,
+        worker_sys.WireD1ExecReq { binding: db.binding.clone(), sql: sql.clone() },
+    )?
+    D1ExecResult { count: w.count, duration: w.duration }
+}
+
+/// Executes a batch of prepared statements atomically.
+pub fn D1Database.batch(db: D1Database, statements: Vec<D1PreparedStatement>) -> Vec<D1Result> needs { worker_sys.Host } fails { Error } {
+    let wire_stmts: Vec<worker_sys.WireD1QueryReq> = []
+    for s in statements {
+        wire_stmts.push(worker_sys.WireD1QueryReq {
+            binding: db.binding.clone()
+            session: s.session_token.clone()
+            sql: s.sql.clone()
+            params_json: encode_d1_params(s.params)
+            mode: "all"
+        })
+    }
+    let resp = host_call<worker_sys.WireD1BatchReq, worker_sys.WireD1BatchResp>(
+        worker_sys.OP_D1_BATCH,
+        worker_sys.WireD1BatchReq { binding: db.binding.clone(), statements: wire_stmts },
+    )?
+    let out: Vec<D1Result> = []
+    for r in resp.results { out.push(d1_result_from_wire(r)) }
+    out
+}
+
+/// Dumps the D1 SQLite database as raw bytes.
+pub fn D1Database.dump(db: D1Database) -> Vec<u8> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireName, worker_sys.WireD1DumpResp>(
+        worker_sys.OP_D1_DUMP,
+        worker_sys.WireName { name: db.binding.clone() },
+    )?
+    worker_sys.decode_b64(resp.bytes_b64) catch {
+        std.Malformed => fail Error.D1 { message: "corrupt base64 in D1 dump" }
+    }
+}
+
+/// Starts a D1 read-replication session pinned to `bookmark`.
+pub fn D1Database.with_session(db: D1Database, bookmark: str) -> D1DatabaseSession {
+    D1DatabaseSession { binding: db.binding.clone(), session_token: bookmark.clone() }
+}
+
+/// Starts a D1 read-replication session with a consistency constraint.
+pub fn D1Database.with_session_constraint(db: D1Database, constraint: D1SessionConstraint) -> D1DatabaseSession {
+    let token = match constraint {
+        .FirstPrimary => "first-primary"
+        .FirstUnconstrained => "first-unconstrained"
+    }
+    D1DatabaseSession { binding: db.binding.clone(), session_token: token }
+}
+
+/// Prepares a statement scoped to `session`.
+pub fn D1DatabaseSession.prepare(session: D1DatabaseSession, sql: str) -> D1PreparedStatement {
+    D1PreparedStatement {
+        binding: session.binding.clone()
+        session_token: session.session_token.clone()
+        sql: sql.clone()
+    }
+}
+
+/// Retrieves the latest session bookmark from the D1 host.
+pub fn D1DatabaseSession.get_bookmark(session: D1DatabaseSession) -> Option<str> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireName, worker_sys.WireOptStr>(
+        worker_sys.OP_D1_SESSION_BOOKMARK,
+        worker_sys.WireName { name: session.binding.clone() },
+    )?
+    if resp.found { .Some(resp.value) } else { .None }
+}
+
+/// Binds positional `D1Value` parameters onto `stmt`.
+pub fn D1PreparedStatement.bind(move stmt: D1PreparedStatement, move params: Vec<D1Value>) -> D1PreparedStatement {
+    stmt.params = move params
+    stmt
+}
+
+/// Executes `stmt` and returns all rows inside a `D1Result`.
+pub fn D1PreparedStatement.all(stmt: D1PreparedStatement) -> D1Result needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireD1QueryReq, worker_sys.WireD1Result>(
+        worker_sys.OP_D1_QUERY,
+        worker_sys.WireD1QueryReq {
+            binding: stmt.binding.clone()
+            session: stmt.session_token.clone()
+            sql: stmt.sql.clone()
+            params_json: encode_d1_params(stmt.params)
+            mode: "all"
+        },
+    )?
+    d1_result_from_wire(w)
+}
+
+/// Executes `stmt` for side effects (INSERT/UPDATE/DELETE) and returns metadata.
+pub fn D1PreparedStatement.run(stmt: D1PreparedStatement) -> D1Result needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireD1QueryReq, worker_sys.WireD1Result>(
+        worker_sys.OP_D1_QUERY,
+        worker_sys.WireD1QueryReq {
+            binding: stmt.binding.clone()
+            session: stmt.session_token.clone()
+            sql: stmt.sql.clone()
+            params_json: encode_d1_params(stmt.params)
+            mode: "run"
+        },
+    )?
+    d1_result_from_wire(w)
+}
+
+/// Executes `stmt` and returns the first row decoded as `T`, or `.None` if empty.
+pub fn D1PreparedStatement.first<T: std.Json + std.Clone>(stmt: D1PreparedStatement) -> Option<T> needs { worker_sys.Host } fails { Error } {
+    let res = stmt.all()?
+    let rows = res.results<T>()?
+    if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
+}
+
+/// Executes `stmt` in raw array-of-arrays mode.
+pub fn D1PreparedStatement.raw(stmt: D1PreparedStatement, column_names: bool) -> str needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireD1QueryReq, worker_sys.WireD1Result>(
+        worker_sys.OP_D1_QUERY,
+        worker_sys.WireD1QueryReq {
+            binding: stmt.binding.clone()
+            session: stmt.session_token.clone()
+            sql: stmt.sql.clone()
+            params_json: encode_d1_params(stmt.params)
+            mode: "raw"
+            column_names
+        },
+    )?
+    if !w.success { fail Error.D1 { message: w.error } }
+    w.results_json
+}

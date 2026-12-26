@@ -1,0 +1,112 @@
+/// Console logging, `Date`, `Delay`, CPU `signal`, and `WorkerVersionMetadata` utilities.
+namespace worker
+
+// ── Console logging ─────────────────────────────────────────────────────────
+
+priv fn emit_console(op: u32, message: str) -> bool needs { worker_sys.Host } {
+    try {
+        let payload = std.json.encode<worker_sys.WireConsoleReq>(worker_sys.WireConsoleReq { message: message.clone() })
+        let _ = worker_sys.Host.call(op, payload)?
+        true
+    } catch {
+        worker_sys.HostError { .. } => false
+    }
+}
+
+/// Emits a `console.debug` log entry through the Workers host.
+pub fn console_debug(message: str) needs { worker_sys.Host } {
+    let _ = emit_console(worker_sys.OP_CONSOLE_DEBUG, message)
+}
+
+/// Emits a `console.log` entry through the Workers host.
+pub fn console_log(message: str) needs { worker_sys.Host } {
+    let _ = emit_console(worker_sys.OP_CONSOLE_LOG, message)
+}
+
+/// Emits a `console.warn` entry through the Workers host.
+pub fn console_warn(message: str) needs { worker_sys.Host } {
+    let _ = emit_console(worker_sys.OP_CONSOLE_WARN, message)
+}
+
+/// Emits a `console.error` entry through the Workers host.
+pub fn console_error(message: str) needs { worker_sys.Host } {
+    let _ = emit_console(worker_sys.OP_CONSOLE_ERROR, message)
+}
+
+// ── Date & Delay ────────────────────────────────────────────────────────────
+
+/// Millisecond-precision UTC timestamp matching `workers-rs/worker/src/date.rs`.
+@derive(Copy, Eq, Ord, Show)
+pub struct Date {
+    priv millis: u64
+}
+
+/// Returns the current host timestamp in milliseconds since the Unix epoch.
+pub fn Date.now() -> Date needs { worker_sys.Host } fails { Error } {
+    let res = host_call<worker_sys.WireAck, worker_sys.WireU64>(
+        worker_sys.OP_DATE_NOW,
+        worker_sys.WireAck { ok: true },
+    )?
+    Date { millis: res.value }
+}
+
+/// Constructs a `Date` from milliseconds since the Unix epoch.
+pub fn Date.from_millis(millis: u64) -> Date {
+    Date { millis }
+}
+
+/// Returns milliseconds since the Unix epoch.
+pub fn Date.as_millis(d: Date) -> u64 { d.millis }
+
+/// Sleeps for `millis` milliseconds via the Workers runtime timer (`setTimeout`).
+pub fn delay_ms(millis: u64) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireDelayReq, worker_sys.WireAck>(
+        worker_sys.OP_DELAY_SLEEP,
+        worker_sys.WireDelayReq { millis },
+    )?
+}
+
+// ── CPU Limit Signal ────────────────────────────────────────────────────────
+
+/// Returns `true` if the Workers runtime registered the CPU signal channel.
+pub fn signal_is_registered() -> bool needs { worker_sys.Host } {
+    worker_sys.Host.signal_status() != worker_sys.SIGNAL_UNREGISTERED
+}
+
+/// Returns `true` when the Workers runtime warns this isolate is approaching its CPU limit.
+pub fn signal_is_near_cpu_limit() -> bool needs { worker_sys.Host } {
+    worker_sys.Host.signal_status() == worker_sys.SIGNAL_NEAR_CPU_LIMIT
+}
+
+/// Condemns the current isolate via `cloudflare:workers` `abortIsolate(reason)`.
+pub fn abort_isolate(reason: str) needs { worker_sys.Host } {
+    worker_sys.Host.abort_isolate(reason)
+}
+
+// ── Worker Version Metadata ─────────────────────────────────────────────────
+
+/// Deployment version metadata bound via `[version_metadata]` in `wrangler.toml`.
+@derive(Eq, Show)
+pub struct WorkerVersionMetadata {
+    priv version_id: str
+    priv version_tag: str
+    priv version_timestamp: str
+}
+
+/// Creates `WorkerVersionMetadata` from a wire response.
+pub fn WorkerVersionMetadata.from_wire(meta: worker_sys.WireVersionMeta) -> WorkerVersionMetadata {
+    WorkerVersionMetadata {
+        version_id: meta.id.clone()
+        version_tag: meta.tag.clone()
+        version_timestamp: meta.timestamp.clone()
+    }
+}
+
+/// Returns the version UUID.
+pub fn WorkerVersionMetadata.id(v: WorkerVersionMetadata) -> str { v.version_id.clone() }
+
+/// Returns the optional user-assigned version tag.
+pub fn WorkerVersionMetadata.tag(v: WorkerVersionMetadata) -> str { v.version_tag.clone() }
+
+/// Returns the RFC 3339 deployment timestamp string.
+pub fn WorkerVersionMetadata.timestamp(v: WorkerVersionMetadata) -> str { v.version_timestamp.clone() }

@@ -1,0 +1,84 @@
+/// Typed host capability service (`worker_sys.Host`) and structured host errors.
+namespace worker_sys
+
+/// Category of failure crossing the Workers host boundary.
+@derive(Copy, Eq, Show)
+pub enum HostErrorKind {
+    Suspended
+    NotFound
+    BindingMissing
+    BadEncoding
+    BufferOverflow
+    JsError
+    RateLimited
+    Internal
+}
+
+/// Error raised by `worker_sys.Host.call`.
+@derive(Eq, Show)
+pub struct HostError {
+    pub kind: HostErrorKind
+    pub code: str
+    pub name: str
+    pub message: str
+}
+
+/// Constructs a `HostError` with a given kind and message.
+pub fn HostError.new(kind: HostErrorKind, message: str) -> HostError {
+    HostError { kind, code: "", name: "", message: message.clone() }
+}
+
+/// Constructs a `HostError` representing async JS suspension awaiting replay.
+pub fn HostError.suspended() -> HostError {
+    HostError { kind: .Suspended, code: "SUSPENDED", name: "Suspended", message: "async host call pending" }
+}
+
+/// Constructs a `HostError` for a missing Worker binding.
+pub fn HostError.binding_missing(binding: str) -> HostError {
+    HostError {
+        kind: .BindingMissing
+        code: "BINDING_MISSING"
+        name: "BindingError"
+        message: "no binding found for `$binding`"
+    }
+}
+
+/// Classifies a wire error JSON payload from the JS runtime into a `HostError`.
+pub fn HostError.from_wire_json(raw: str) -> HostError {
+    let wire = std.json.decode<WireError>(raw) catch {
+        std.json.Bad { .. } => {
+            return HostError { kind: .JsError, code: "", name: "Error", message: raw.clone() }
+        }
+    }
+    let kind = classify_error_code(wire.code)
+    HostError { kind, code: wire.code, name: wire.name, message: wire.message }
+}
+
+priv fn classify_error_code(code: str) -> HostErrorKind {
+    if code == "BINDING_MISSING" { return .BindingMissing }
+    if code == "NOT_FOUND" { return .NotFound }
+    if code == "E_RATE_LIMIT_EXCEEDED" || code == "E_DAILY_LIMIT_EXCEEDED" { return .RateLimited }
+    if code == "E_INTERNAL_SERVER_ERROR" { return .Internal }
+    .JsError
+}
+
+/// Abstract host interface to the Cloudflare Workers runtime.
+///
+/// Production Wasm Workers wire `worker_wasm.Host`; native tests wire `worker_sys.Host.Memory`.
+pub service Host {
+    /// Invokes a host runtime operation identified by `op` with a JSON payload.
+    fn call(op: u32, payload: str) -> str fails { HostError }
+    /// Returns the runtime CPU signal status (`SIGNAL_SENTINEL` or `SIGNAL_NEAR_CPU_LIMIT`).
+    fn signal_status() -> u32
+    /// Condemns the current isolate with a diagnostic reason string.
+    fn abort_isolate(reason: str)
+}
+
+/// Calls `Host.call` with a JSON-encoded request and decodes the JSON response.
+pub fn call_json<Req: std.Json, Resp: std.Json>(op: u32, req: Req) -> Resp needs { Host } fails { HostError } {
+    let encoded = std.json.encode<Req>(req)
+    let raw = Host.call(op, encoded)?
+    std.json.decode<Resp>(raw) catch {
+        std.json.Bad { .. } => fail HostError.new(.BadEncoding, "invalid host JSON response for op ${op}")
+    }
+}

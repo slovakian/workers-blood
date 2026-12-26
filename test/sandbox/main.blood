@@ -1,0 +1,227 @@
+/// Comprehensive `worker_sandbox` integration Worker exercising every major Cloudflare Workers
+/// binding and event handler over real `wasm32-unknown-unknown` + JS replay bridge.
+namespace worker_sandbox
+
+@derive(std.Json, Eq, Show)
+priv struct EchoResp {
+    method: str
+    path: str
+    body: str
+    greeting: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct UserRow {
+    id: i64
+    name: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct JobMsg {
+    task: str
+}
+
+@derive(Copy, Eq, Show)
+priv enum SandboxRoute {
+    Hello
+    Echo
+    CorsRoute
+    ParamRoute
+    WildcardRoute
+    DigestRoute
+    KvGet
+    KvPut
+    KvDelete
+    R2Get
+    R2Put
+    D1Users
+    DoCounter
+    CacheGet
+    CachePut
+    Subrequest
+    QueueSend
+    RateLimit
+    SecretRoute
+    SignalRoute
+    ErrorRoute
+}
+
+priv fn build_router() -> worker.Router<SandboxRoute, ()> fails { worker.Error } {
+    worker.Router.new<SandboxRoute>()
+        .get("/hello", .Hello)?
+        .post("/echo", .Echo)?
+        .get("/cors", .CorsRoute)?
+        .get("/params/:id", .ParamRoute)?
+        .get("/files/*path", .WildcardRoute)?
+        .post("/digest", .DigestRoute)?
+        .get("/kv/:key", .KvGet)?
+        .put("/kv/:key", .KvPut)?
+        .delete("/kv/:key", .KvDelete)?
+        .get("/r2/:key", .R2Get)?
+        .put("/r2/:key", .R2Put)?
+        .get("/d1/users", .D1Users)?
+        .get("/do/:name", .DoCounter)?
+        .get("/cache/:key", .CacheGet)?
+        .put("/cache/:key", .CachePut)?
+        .get("/subrequest", .Subrequest)?
+        .post("/queue/send", .QueueSend)?
+        .get("/rate-limit/:key", .RateLimit)?
+        .get("/secret", .SecretRoute)?
+        .get("/signal", .SignalRoute)?
+        .get("/error", .ErrorRoute)?
+}
+
+priv fn handle_http_route(route: SandboxRoute, move req: worker.Request, ctx: worker.RouteContext<()>) -> worker.Response needs { worker_sys.Host } fails { worker.Error } {
+    match route {
+        .Hello => worker.Response.ok("Hello from workers-blood!")?
+        .Echo => {
+            let greeting = ctx.var("GREETING")?.to_string()
+            let method = req.method().as_str()
+            let path = req.path()
+            let body = req.text()?
+            worker.Response.from_json<EchoResp>(EchoResp { method, path, body, greeting })?
+        }
+        .CorsRoute => {
+            let cors = worker.Cors.new().with_origins(["*"]).with_methods([.Get, .Post]).with_max_age(600u32)
+            worker.Response.ok("cors-ok")?.with_cors(cors)?
+        }
+        .ParamRoute => worker.Response.ok("param=${ctx.param("id") ?? ""}")?
+        .WildcardRoute => worker.Response.ok("wild=${ctx.param("path") ?? ""}")?
+        .DigestRoute => {
+            let body = req.bytes()?
+            let ds = worker.DigestStream.new(.Sha256)
+            ds.write(body.view_of())
+            worker.Response.ok(ds.digest_hex())?
+        }
+        .SignalRoute => worker.Response.ok("registered=${worker.signal_is_registered()},near=${worker.signal_is_near_cpu_limit()}")?
+        .ErrorRoute => fail worker.Error.JsError { message: "intentional sandbox error" }
+        other => handle_binding_route(other, move req, ctx)?
+    }
+}
+
+priv fn handle_binding_route(route: SandboxRoute, move req: worker.Request, ctx: worker.RouteContext<()>) -> worker.Response needs { worker_sys.Host } fails { worker.Error } {
+    match route {
+        .KvGet => {
+            let key = ctx.param("key") ?? ""
+            match ctx.kv("KV")?.get(key).text()? {
+                .Some(v) => worker.Response.ok(v)?
+                .None => worker.Response.error("Not Found", 404u16)?
+            }
+        }
+        .KvPut => {
+            let key = ctx.param("key") ?? ""
+            let val = req.text()?
+            ctx.kv("KV")?.put(key, val).execute()?
+            worker.Response.ok("kv-put-ok")?
+        }
+        .KvDelete => {
+            let key = ctx.param("key") ?? ""
+            ctx.kv("KV")?.delete(key)?
+            worker.Response.ok("kv-del-ok")?
+        }
+        .R2Get => {
+            let key = ctx.param("key") ?? ""
+            match ctx.bucket("BUCKET")?.get(key).execute()? {
+                .Some(obj) => worker.Response.ok(obj.text()? ?? "")?
+                .None => worker.Response.error("Not Found", 404u16)?
+            }
+        }
+        .R2Put => {
+            let key = ctx.param("key") ?? ""
+            let body = req.text()?
+            let obj = ctx.bucket("BUCKET")?.put_text(key, body).execute()?
+            worker.Response.ok("size=${obj.size}")?
+        }
+        .D1Users => {
+            let rows = ctx.d1("DB")?.prepare("SELECT id, name FROM users").all()?.results<UserRow>()?
+            worker.Response.from_json<Vec<UserRow>>(rows)?
+        }
+        .DoCounter => {
+            let name = ctx.param("name") ?? "default"
+            let stub = ctx.durable_object("COUNTER")?.get_by_name(name)?
+            stub.fetch_with_str("https://counter.internal/inc")?
+        }
+        .CacheGet => {
+            let key = "https://cache.internal/${ctx.param("key") ?? ""}"
+            match worker.Cache.default().get(key)? {
+                .Some(resp) => resp
+                .None => worker.Response.error("Cache Miss", 404u16)?
+            }
+        }
+        .CachePut => {
+            let key = "https://cache.internal/${ctx.param("key") ?? ""}"
+            let body = req.text()?
+            worker.Cache.default().put(key, worker.Response.ok(body)?)?
+            worker.Response.ok("cached")?
+        }
+        .Subrequest => worker.Fetch.url("https://upstream.test/data")?.send()?
+        .QueueSend => {
+            let task = req.text()?
+            ctx.env.queue("JOBS")?.send<JobMsg>(JobMsg { task })?
+            worker.Response.ok("queued")?
+        }
+        .RateLimit => {
+            let key = ctx.param("key") ?? "anon"
+            let out = ctx.rate_limiter("LIMITER")?.limit(key)?
+            if out.success { worker.Response.ok("allowed")? } else { worker.Response.error("Too Many Requests", 429u16)? }
+        }
+        .SecretRoute => worker.Response.ok(ctx.secret("API_TOKEN")?.to_string())?
+        _ => worker.Response.error("Not Found", 404u16)?
+    }
+}
+
+priv fn handle_fetch(move req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Response needs { worker_sys.Host } fails { worker.Error } {
+    let router = build_router()?
+    router.run(move req, env) { route, move r, move c => handle_http_route(route, move r, c)? }?
+}
+
+priv fn handle_scheduled(ev: worker.ScheduledEvent, env: worker.Env, _ctx: worker.ScheduleContext) needs { worker_sys.Host } fails { worker.Error } {
+    env.kv("KV")?.put("last_cron", ev.cron).execute()?
+}
+
+priv fn handle_queue(batch: worker.MessageBatch, env: worker.Env, _ctx: worker.Context) needs { worker_sys.Host } fails { worker.Error } {
+    let kv = env.kv("KV")?
+    for msg in batch.messages() {
+        let job = msg.body<JobMsg>()?
+        kv.put("job:${msg.id}", job.task).execute()?
+        msg.ack()?
+    }
+}
+
+priv fn handle_counter_do(state: worker.DurableState, _env: worker.Env, _req: worker.Request) -> worker.Response needs { worker_sys.Host } fails { worker.Error } {
+    let st = state.storage()
+    let cur = st.get<i64>("n")? ?? 0
+    let next = cur + 1
+    st.put<i64>("n", next)?
+    worker.Response.ok("count=${next}")?
+}
+
+priv fn handle_counter_alarm(state: worker.DurableState, _env: worker.Env) -> worker.Response needs { worker_sys.Host } fails { worker.Error } {
+    state.storage().put<i64>("n", 0)?
+    worker.Response.ok("alarm-reset")?
+}
+
+@export("wb_fetch")
+pub fn wb_fetch(raw_req: [u8]) -> i32 needs { worker_wasm.WasmBridge } {
+    provide { worker_wasm.Host } { worker_wasm.run_export(raw_req) { json => worker.dispatch_fetch(json, true, { move req, env, ctx => try handle_fetch(move req, env, ctx) }) } }
+}
+
+@export("wb_scheduled")
+pub fn wb_scheduled(raw_ev: [u8]) -> i32 needs { worker_wasm.WasmBridge } {
+    provide { worker_wasm.Host } { worker_wasm.run_export(raw_ev) { json => worker.dispatch_scheduled(json, { ev, env, ctx => try handle_scheduled(ev, env, ctx) }) } }
+}
+
+@export("wb_queue")
+pub fn wb_queue(raw_batch: [u8]) -> i32 needs { worker_wasm.WasmBridge } {
+    provide { worker_wasm.Host } { worker_wasm.run_export(raw_batch) { json => worker.dispatch_queue(json, { batch, env, ctx => try handle_queue(batch, env, ctx) }) } }
+}
+
+@export("wb_do_Counter_fetch")
+pub fn wb_do_counter_fetch(raw_req: [u8]) -> i32 needs { worker_wasm.WasmBridge } {
+    provide { worker_wasm.Host } { worker_wasm.run_export(raw_req) { json => worker.dispatch_durable_fetch(json, { st, env, move req => try handle_counter_do(st, env, req) }) } }
+}
+
+@export("wb_do_Counter_alarm")
+pub fn wb_do_counter_alarm(raw_obj: [u8]) -> i32 needs { worker_wasm.WasmBridge } {
+    provide { worker_wasm.Host } { worker_wasm.run_export(raw_obj) { json => worker.dispatch_durable_alarm(json, { st, env => try handle_counter_alarm(st, env) }) } }
+}

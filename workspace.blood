@@ -1,0 +1,16 @@
+Workspace {
+    members: [
+        "worker-sys"
+        "worker-wasm"
+        "worker"
+        "worker-codegen"
+        "worker-build"
+        "examples/hello-world"
+        "examples/router"
+        "examples/kv"
+        "examples/durable-counter"
+        "examples/rpc"
+        "test/sandbox"
+    ]
+    toolchain: "0.0.23"
+}

@@ -1,0 +1,15 @@
+/// Isolated `wasm32-unknown-unknown` FFI bridge package for Cloudflare Workers.
+///
+/// Keeping `--allow-undefined` in this dedicated leaf package allows `worker_sys`,
+/// `worker`, `worker_codegen`, and `worker_build` to compile and run native tests
+/// on macOS/Linux/Windows without Wasm linker flags.
+Package {
+    name: "worker_wasm"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "worker_sys" }]
+    ffi: Ffi {
+        symbols: ["wb_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

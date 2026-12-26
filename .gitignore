@@ -1,0 +1,12 @@
+.blood/
+.blood-anything/
+build/
+dist/
+target/
+node_modules/
+*.wasm
+*.wasm.map
+*.o
+*.ll
+.DS_Store
+worker-build/worker-build

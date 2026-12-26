@@ -1,0 +1,12 @@
+/// Minimal "Hello, World!" Cloudflare Worker written in Blood.
+namespace example_hello_world
+
+priv fn handle_fetch(req: worker.Request, _env: worker.Env, _ctx: worker.Context) -> worker.Response needs { worker_sys.Host } fails { worker.Error } {
+    worker.console_log("${req.method().as_str()} ${req.path()}")
+    worker.Response.ok("Hello, World from Blood!")?
+}
+
+@export("wb_fetch")
+pub fn wb_fetch(raw_req: [u8]) -> i32 needs { worker_wasm.WasmBridge } {
+    provide { worker_wasm.Host } { worker_wasm.run_export(raw_req) { json => worker.dispatch_fetch(json, true, { move req, env, ctx => try handle_fetch(req, env, ctx) }) } }
+}

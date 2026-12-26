@@ -1,0 +1,85 @@
+/// HTTP request methods matching `workers-rs/worker/src/http.rs` (including RFC 10008 `QUERY`).
+namespace worker
+
+/// Standard and extension HTTP methods supported by Cloudflare Workers.
+@derive(Copy, Eq, Hash, Show)
+pub enum Method {
+    Head
+    Get
+    Post
+    Put
+    Patch
+    Delete
+    Options
+    Connect
+    Trace
+    Report
+    Query
+}
+
+/// Parses an HTTP method string (ASCII case-insensitive).
+pub fn Method.from_str(s: str) -> Method fails { Error } {
+    let up = ascii_upper(s)
+    if up == "HEAD" { return .Head }
+    if up == "GET" { return .Get }
+    if up == "POST" { return .Post }
+    if up == "PUT" { return .Put }
+    if up == "PATCH" { return .Patch }
+    if up == "DELETE" { return .Delete }
+    if up == "OPTIONS" { return .Options }
+    if up == "CONNECT" { return .Connect }
+    if up == "TRACE" { return .Trace }
+    if up == "REPORT" { return .Report }
+    if up == "QUERY" { return .Query }
+    fail Error.Http { message: "unsupported HTTP method: ${s}" }
+}
+
+/// Returns the canonical uppercase wire spelling of `m`.
+pub fn Method.as_str(m: Method) -> str {
+    match m {
+        .Head => "HEAD"
+        .Get => "GET"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Report => "REPORT"
+        .Query => "QUERY"
+    }
+}
+
+/// Returns every HTTP method registered by `Router.on`.
+pub fn Method.all() -> Vec<Method> {
+    [.Head, .Get, .Post, .Put, .Patch, .Delete, .Options, .Connect, .Trace, .Report, .Query]
+}
+
+/// Converts ASCII letters in `s` to uppercase without altering non-ASCII bytes.
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+/// Converts ASCII letters in `s` to lowercase without altering non-ASCII bytes.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}

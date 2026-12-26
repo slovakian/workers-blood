@@ -1,0 +1,81 @@
+/// Unit tests for `worker_sys` wire codecs, error classification, and `Host.Memory`.
+namespace worker_sys
+
+test "base64 wire roundtrip preserves binary bytes" {
+    let raw: Vec<u8> = [0u8, 1u8, 127u8, 128u8, 255u8, 65u8, 66u8, 67u8]
+    let encoded = encode_b64(raw.view_of())
+    let decoded = decode_b64(encoded)?
+    assert decoded == raw
+}
+
+test "HostError.from_wire_json classifies coded Cloudflare errors" {
+    let e1 = HostError.from_wire_json("{\"code\":\"BINDING_MISSING\",\"name\":\"Error\",\"message\":\"missing\"}")
+    assert e1.kind == .BindingMissing
+    let e2 = HostError.from_wire_json("{\"code\":\"E_RATE_LIMIT_EXCEEDED\",\"name\":\"Error\",\"message\":\"slow down\"}")
+    assert e2.kind == .RateLimited
+    let e3 = HostError.from_wire_json("plain text failure")
+    assert e3.kind == .JsError && e3.message == "plain text failure"
+}
+
+test "Host.Memory simulates KV put, get, list, and delete" {
+    let st = MemoryState.new()
+    st.add_kv("CACHE")
+    let m = MemoryCell.new(move st)
+    errdefer MemoryCell.close(move m)
+    provide { Host.Memory(m.handle()) } {
+        let _ = call_json<WireKvPutReq, WireAck>(OP_KV_PUT, WireKvPutReq {
+            binding: "CACHE"
+            key: "user:1"
+            value_b64: encode_b64(std.bytes.of_str("ada").view_of())
+            metadata_json: "{\"role\":\"admin\"}"
+            has_metadata: true
+        })?
+        let got = call_json<WireKvGetReq, WireKvGetResp>(OP_KV_GET, WireKvGetReq {
+            binding: "CACHE"
+            key: "user:1"
+            with_metadata: true
+        })?
+        assert got.found
+        assert std.text.from_utf8(decode_b64(got.value_b64)?)? == "ada"
+        assert got.has_metadata && got.metadata_json == "{\"role\":\"admin\"}"
+
+        let listed = call_json<WireKvListReq, WireKvListResp>(OP_KV_LIST, WireKvListReq {
+            binding: "CACHE"
+            prefix: "user:"
+        })?
+        assert listed.list_complete && listed.keys.len() == 1u64 && listed.keys[0].name == "user:1"
+
+        let _ = call_json<WireKvDeleteReq, WireAck>(OP_KV_DELETE, WireKvDeleteReq {
+            binding: "CACHE"
+            key: "user:1"
+        })?
+        let gone = call_json<WireKvGetReq, WireKvGetResp>(OP_KV_GET, WireKvGetReq {
+            binding: "CACHE"
+            key: "user:1"
+        })?
+        assert !gone.found
+    }
+    let _ = MemoryCell.into_state(move m)
+}
+
+test "Host.Memory enforces rate limits and captures spans and signals" {
+    let st = MemoryState.new()
+    st.add_rate_limiter("RL", 2u64)
+    st.signal = SIGNAL_NEAR_CPU_LIMIT
+    let m = MemoryCell.new(move st)
+    errdefer MemoryCell.close(move m)
+    provide { Host.Memory(m.handle()) } {
+        assert Host.signal_status() == SIGNAL_NEAR_CPU_LIMIT
+        let r1 = call_json<WireRateLimitReq, WireRateLimitResp>(OP_RATE_LIMIT, WireRateLimitReq { binding: "RL", key: "ip:1" })?
+        let r2 = call_json<WireRateLimitReq, WireRateLimitResp>(OP_RATE_LIMIT, WireRateLimitReq { binding: "RL", key: "ip:1" })?
+        let r3 = call_json<WireRateLimitReq, WireRateLimitResp>(OP_RATE_LIMIT, WireRateLimitReq { binding: "RL", key: "ip:1" })?
+        assert r1.success && r2.success && !r3.success
+
+        let sp = call_json<WireSpanStartReq, WireSpanStartResp>(OP_SPAN_START, WireSpanStartReq { name: "handle" })?
+        let _ = call_json<WireSpanEndReq, WireAck>(OP_SPAN_END, WireSpanEndReq { span_id: sp.span_id })?
+        Host.abort_isolate("test abort")
+    }
+    let final_state = MemoryCell.into_state(move m)
+    assert final_state.spans.len() == 1u64 && final_state.spans[0].ended
+    assert final_state.aborted_reason == .Some("test abort")
+}

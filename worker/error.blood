@@ -1,0 +1,113 @@
+/// Structured error types for Cloudflare Workers matching `workers-rs/worker/src/error.rs`.
+namespace worker
+
+/// All recoverable error variants returned by `worker` APIs.
+@derive(Eq, Show)
+pub enum Error {
+    BadEncoding
+    BodyUsed
+    Json { message: str, status: u16 }
+    JsError { message: str }
+    Http { message: str }
+    BindingError { binding: str }
+    RouteInsertError { message: str }
+    RouteNoData
+    InvalidStatus { status: u16, message: str }
+    InvalidHeader { message: str }
+    InvalidUrl { message: str }
+    Serialization { message: str }
+    Utf8 { message: str }
+    Kv { message: str }
+    D1 { message: str }
+    R2 { message: str }
+    Durable { message: str }
+    Queue { message: str }
+    EmailRecipientSuppressed { message: str }
+    EmailRecipientNotAllowed { message: str }
+    RateLimitExceeded { message: str }
+    DailyLimitExceeded { message: str }
+    InternalError { message: str }
+    Suspended
+    UnknownJsError { name: str, message: str, code: str }
+}
+
+/// Returns `true` when `err` represents an async host suspension awaiting replay.
+pub fn Error.is_suspended(err: Error) -> bool {
+    err is .Suspended
+}
+
+/// Converts a `worker_sys.HostError` into a typed `worker.Error`, preserving coded Cloudflare errors.
+pub fn Error.from_host(err: worker_sys.HostError) -> Error {
+    if err.kind == .Suspended { return .Suspended }
+    if err.kind == .BindingMissing { return .BindingError { binding: err.message.clone() } }
+    if err.code == "E_RECIPIENT_SUPPRESSED" { return .EmailRecipientSuppressed { message: err.message.clone() } }
+    if err.code == "RCPT_NOT_ALLOWED" { return .EmailRecipientNotAllowed { message: err.message.clone() } }
+    if err.code == "E_RATE_LIMIT_EXCEEDED" { return .RateLimitExceeded { message: err.message.clone() } }
+    if err.code == "E_DAILY_LIMIT_EXCEEDED" { return .DailyLimitExceeded { message: err.message.clone() } }
+    if err.code == "E_INTERNAL_SERVER_ERROR" { return .InternalError { message: err.message.clone() } }
+    if err.name != "" && err.name != "Error" {
+        return .UnknownJsError { name: err.name.clone(), message: err.message.clone(), code: err.code.clone() }
+    }
+    .JsError { message: err.message.clone() }
+}
+
+/// Renders `err` as a human-readable message matching `workers-rs`'s `Display` format.
+pub fn Error.message(err: Error) -> str {
+    match err {
+        .BadEncoding => "content-type mismatch"
+        .BodyUsed => "body has already been read"
+        .Json { message, status } => "${message} (status: ${status})"
+        .JsError { message } => message.clone()
+        .Http { message } => "HTTP error: ${message}"
+        .BindingError { binding } => "no binding found for `${binding}`"
+        .RouteInsertError { message } => "failed to insert route: ${message}"
+        .RouteNoData => "route has no corresponding shared data"
+        .InvalidStatus { status, message } => "invalid HTTP status code ${status}: ${message}"
+        .InvalidHeader { message } => "invalid header: ${message}"
+        .InvalidUrl { message } => "invalid URL: ${message}"
+        .Serialization { message } => "JSON serialization error: ${message}"
+        .Utf8 { message } => "UTF-8 decoding error: ${message}"
+        .Kv { message } => "KV error: ${message}"
+        .D1 { message } => "D1: ${message}"
+        .R2 { message } => "R2 error: ${message}"
+        .Durable { message } => "Durable Object error: ${message}"
+        .Queue { message } => "Queue error: ${message}"
+        .EmailRecipientSuppressed { message } => "EmailRecipientSuppressed: ${message}"
+        .EmailRecipientNotAllowed { message } => "EmailRecipientNotAllowed: ${message}"
+        .RateLimitExceeded { message } => "RateLimitExceeded: ${message}"
+        .DailyLimitExceeded { message } => "DailyLimitExceeded: ${message}"
+        .InternalError { message } => "InternalError: ${message}"
+        .Suspended => "async host call pending"
+        .UnknownJsError { name, message, code } => {
+            let prefix = if name == "" { "Error" } else { name }
+            if code != "" { "${prefix} [${code}]: ${message}" } else { "${prefix}: ${message}" }
+        }
+    }
+}
+
+/// Encodes `err` into a `worker_sys.WireError` preserving Cloudflare error codes for JS callers.
+pub fn Error.to_wire(err: Error) -> worker_sys.WireError {
+    match err {
+        .EmailRecipientSuppressed { message } => worker_sys.WireError { code: "E_RECIPIENT_SUPPRESSED", name: "Error", message: message.clone() }
+        .EmailRecipientNotAllowed { message } => worker_sys.WireError { code: "RCPT_NOT_ALLOWED", name: "Error", message: message.clone() }
+        .RateLimitExceeded { message } => worker_sys.WireError { code: "E_RATE_LIMIT_EXCEEDED", name: "Error", message: message.clone() }
+        .DailyLimitExceeded { message } => worker_sys.WireError { code: "E_DAILY_LIMIT_EXCEEDED", name: "Error", message: message.clone() }
+        .InternalError { message } => worker_sys.WireError { code: "E_INTERNAL_SERVER_ERROR", name: "Error", message: message.clone() }
+        .UnknownJsError { name, message, code } => worker_sys.WireError { code: code.clone(), name: name.clone(), message: message.clone() }
+        other => worker_sys.WireError { code: "", name: "Error", message: other.message() }
+    }
+}
+
+/// Internal helper wrapping `worker_sys.call_json` and converting `HostError` to `worker.Error`.
+pub fn host_call<Req: std.Json, Resp: std.Json>(op: u32, req: Req) -> Resp needs { worker_sys.Host } fails { Error } {
+    worker_sys.call_json<Req, Resp>(op, req) catch {
+        e => fail Error.from_host(e)
+    }
+}
+
+/// Internal helper wrapping raw `worker_sys.Host.call` and converting `HostError` to `worker.Error`.
+pub fn host_call_raw(op: u32, payload: str) -> str needs { worker_sys.Host } fails { Error } {
+    worker_sys.Host.call(op, payload) catch {
+        e => fail Error.from_host(e)
+    }
+}

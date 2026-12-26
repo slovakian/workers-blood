@@ -1,0 +1,368 @@
+/// WebSockets, TCP/UDP `Socket`s, Cloudflare `Container`, and `Hyperdrive`
+/// ported from `workers-rs/worker/src/{websocket,socket,container,hyperdrive}.rs`.
+namespace worker
+
+// ── WebSockets ──────────────────────────────────────────────────────────────
+
+/// Handle to a Cloudflare Workers WebSocket endpoint.
+@derive(Eq, Show)
+pub struct WebSocket {
+    priv ws_id: str
+}
+
+/// Creates a `WebSocket` handle wrapping a host WebSocket ID.
+pub fn WebSocket.from_id(id: str) -> WebSocket {
+    WebSocket { ws_id: id.clone() }
+}
+
+/// Returns the host handle ID of `ws`.
+pub fn WebSocket.id(ws: WebSocket) -> str { ws.ws_id.clone() }
+
+/// Pair of connected client and server `WebSocket`s (`WebSocketPair`).
+@derive(Eq, Show)
+pub struct WebSocketPair {
+    pub client: WebSocket
+    pub server: WebSocket
+}
+
+/// Allocates a new `WebSocketPair` via the host runtime.
+pub fn WebSocketPair.new() -> WebSocketPair needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireAck, worker_sys.WireWsPairResp>(
+        worker_sys.OP_WS_PAIR,
+        worker_sys.WireAck { ok: true },
+    )?
+    WebSocketPair { client: WebSocket { ws_id: w.client_id }, server: WebSocket { ws_id: w.server_id } }
+}
+
+/// Opens an outbound WebSocket client connection to `url`.
+pub fn WebSocket.connect(url: str, move protocols: Vec<str> = []) -> WebSocket needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireWsConnectReq, worker_sys.WireName>(
+        worker_sys.OP_WS_CONNECT,
+        worker_sys.WireWsConnectReq { url: url.clone(), protocols },
+    )?
+    WebSocket { ws_id: w.name }
+}
+
+/// Accepts the server side of a WebSocket connection.
+pub fn WebSocket.accept(ws: WebSocket) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireName, worker_sys.WireAck>(
+        worker_sys.OP_WS_ACCEPT,
+        worker_sys.WireName { name: ws.ws_id.clone() },
+    )?
+}
+
+/// Sends a UTF-8 text frame over `ws`.
+pub fn WebSocket.send_text(ws: WebSocket, text: str) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireWsSendReq, worker_sys.WireAck>(
+        worker_sys.OP_WS_SEND,
+        worker_sys.WireWsSendReq { ws_id: ws.ws_id.clone(), is_binary: false, text: text.clone() },
+    )?
+}
+
+/// Sends a JSON-serialized text frame over `ws`.
+pub fn WebSocket.send_json<T: std.Json>(ws: WebSocket, value: T) needs { worker_sys.Host } fails { Error } {
+    ws.send_text(std.json.encode<T>(value))?
+}
+
+/// Sends a binary frame over `ws`.
+pub fn WebSocket.send_bytes(ws: WebSocket, data: [u8]) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireWsSendReq, worker_sys.WireAck>(
+        worker_sys.OP_WS_SEND,
+        worker_sys.WireWsSendReq {
+            ws_id: ws.ws_id.clone()
+            is_binary: true
+            bytes_b64: worker_sys.encode_b64(data)
+        },
+    )?
+}
+
+/// Closes `ws` with optional status `code` and `reason`.
+pub fn WebSocket.close(ws: WebSocket, code: u16 = 1000u16, reason: str = "") needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireWsCloseReq, worker_sys.WireAck>(
+        worker_sys.OP_WS_CLOSE,
+        worker_sys.WireWsCloseReq { ws_id: ws.ws_id.clone(), code, reason: reason.clone() },
+    )?
+}
+
+/// Persists a JSON-serializable hibernation attachment on `ws`.
+pub fn WebSocket.serialize_attachment<T: std.Json>(ws: WebSocket, value: T) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireWsAttachReq, worker_sys.WireAck>(
+        worker_sys.OP_WS_SET_ATTACHMENT,
+        worker_sys.WireWsAttachReq { ws_id: ws.ws_id.clone(), value_json: std.json.encode<T>(value) },
+    )?
+}
+
+/// Reads back the JSON hibernation attachment on `ws`, if any.
+pub fn WebSocket.deserialize_attachment<T: std.Json>(ws: WebSocket) -> Option<T> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireWsAttachReq, worker_sys.WireOptStr>(
+        worker_sys.OP_WS_GET_ATTACHMENT,
+        worker_sys.WireWsAttachReq { ws_id: ws.ws_id.clone() },
+    )?
+    if !resp.found { return .None }
+    let v = std.json.decode<T>(resp.value) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode WebSocket attachment" }
+    }
+    .Some(v)
+}
+
+// ── TCP & UDP Sockets (`cloudflare:sockets`) ────────────────────────────────
+
+/// TLS mode for outbound TCP sockets.
+@derive(Copy, Eq, Show)
+pub enum SecureTransport {
+    Off
+    On
+    StartTls
+}
+
+/// Returns the wire string for `SecureTransport`.
+pub fn SecureTransport.as_str(t: SecureTransport) -> str {
+    match t {
+        .Off => "off"
+        .On => "on"
+        .StartTls => "starttls"
+    }
+}
+
+/// Builder for outbound TCP socket connections (`ConnectionBuilder.new()`).
+@derive(Copy, Eq, Show)
+pub struct ConnectionBuilder {
+    pub secure_transport: SecureTransport = .Off
+    pub allow_half_open: bool = false
+}
+
+/// Creates a default `ConnectionBuilder`.
+pub fn ConnectionBuilder.new() -> ConnectionBuilder {
+    ConnectionBuilder {}
+}
+
+/// Sets the TLS mode on `b`.
+pub fn ConnectionBuilder.secure_transport(move b: ConnectionBuilder, mode: SecureTransport) -> ConnectionBuilder {
+    b.secure_transport = mode
+    b
+}
+
+/// Configures TCP half-open behavior on `b`.
+pub fn ConnectionBuilder.allow_half_open(move b: ConnectionBuilder, allow: bool) -> ConnectionBuilder {
+    b.allow_half_open = allow
+    b
+}
+
+/// Connects to `hostname:port` via `cloudflare:sockets`.
+pub fn ConnectionBuilder.connect(b: ConnectionBuilder, hostname: str, port: u16) -> Socket needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireSocketConnectReq, worker_sys.WireSocketId>(
+        worker_sys.OP_SOCKET_CONNECT,
+        worker_sys.WireSocketConnectReq {
+            hostname: hostname.clone()
+            port
+            secure_transport: b.secure_transport.as_str()
+            allow_half_open: b.allow_half_open
+        },
+    )?
+    Socket { socket_id: w.socket_id }
+}
+
+/// Handle to an outbound or inbound TCP `Socket`.
+@derive(Eq, Show)
+pub struct Socket {
+    priv socket_id: str
+}
+
+/// Creates a `Socket` from a host socket ID (e.g. from inbound `connect` handler).
+pub fn Socket.from_id(id: str) -> Socket { Socket { socket_id: id.clone() } }
+
+/// Returns a new `ConnectionBuilder`.
+pub fn Socket.builder() -> ConnectionBuilder { ConnectionBuilder.new() }
+
+/// Reads the next chunk of bytes from `s`, returning `.None` on EOF.
+pub fn Socket.read(s: Socket, max_bytes: u64 = 65536u64) -> Option<Vec<u8>> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireSocketReadReq, worker_sys.WireSocketDataResp>(
+        worker_sys.OP_SOCKET_READ,
+        worker_sys.WireSocketReadReq { socket_id: s.socket_id.clone(), max_bytes },
+    )?
+    if resp.eof { return .None }
+    let bytes = worker_sys.decode_b64(resp.data_b64) catch {
+        std.Malformed => fail Error.BadEncoding
+    }
+    .Some(bytes)
+}
+
+/// Writes `data` bytes onto `s`.
+pub fn Socket.write(s: Socket, data: [u8]) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireSocketWriteReq, worker_sys.WireAck>(
+        worker_sys.OP_SOCKET_WRITE,
+        worker_sys.WireSocketWriteReq { socket_id: s.socket_id.clone(), data_b64: worker_sys.encode_b64(data) },
+    )?
+}
+
+/// Upgrades a `StartTls` socket to TLS, returning the upgraded `Socket`.
+pub fn Socket.start_tls(s: Socket) -> Socket needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireSocketId, worker_sys.WireSocketId>(
+        worker_sys.OP_SOCKET_START_TLS,
+        worker_sys.WireSocketId { socket_id: s.socket_id.clone() },
+    )?
+    Socket { socket_id: w.socket_id }
+}
+
+/// Closes `s`.
+pub fn Socket.close(s: Socket) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireSocketId, worker_sys.WireAck>(
+        worker_sys.OP_SOCKET_CLOSE,
+        worker_sys.WireSocketId { socket_id: s.socket_id.clone() },
+    )?
+}
+
+/// Handle to an inbound UDP socket (`connect(udp)`).
+@derive(Eq, Show)
+pub struct UdpSocket {
+    priv socket_id: str
+}
+
+/// Creates a `UdpSocket` handle from a host socket ID.
+pub fn UdpSocket.from_id(id: str) -> UdpSocket { UdpSocket { socket_id: id.clone() } }
+
+/// Receives the next UDP datagram, returning `.None` on EOF.
+pub fn UdpSocket.recv(s: UdpSocket) -> Option<Vec<u8>> needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireSocketReadReq, worker_sys.WireSocketDataResp>(
+        worker_sys.OP_UDP_RECV,
+        worker_sys.WireSocketReadReq { socket_id: s.socket_id.clone() },
+    )?
+    if resp.eof { return .None }
+    let bytes = worker_sys.decode_b64(resp.data_b64) catch {
+        std.Malformed => fail Error.BadEncoding
+    }
+    .Some(bytes)
+}
+
+/// Sends a UDP datagram payload.
+pub fn UdpSocket.send(s: UdpSocket, data: [u8]) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireSocketWriteReq, worker_sys.WireAck>(
+        worker_sys.OP_UDP_SEND,
+        worker_sys.WireSocketWriteReq { socket_id: s.socket_id.clone(), data_b64: worker_sys.encode_b64(data) },
+    )?
+}
+
+/// Closes `s`.
+pub fn UdpSocket.close(s: UdpSocket) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireSocketId, worker_sys.WireAck>(
+        worker_sys.OP_SOCKET_CLOSE,
+        worker_sys.WireSocketId { socket_id: s.socket_id.clone() },
+    )?
+}
+
+// ── Cloudflare Containers & Hyperdrive ──────────────────────────────────────
+
+/// Startup configuration for a Cloudflare Container (`ctx.container`).
+@derive(Eq, Show)
+pub struct ContainerStartupOptions {
+    pub entrypoint: Vec<str> = []
+    pub enable_internet: bool = false
+    pub env: Vec<worker_sys.WirePair> = []
+}
+
+/// Handle to a Durable Object's attached Cloudflare Container.
+@derive(Eq, Show)
+pub struct Container {
+    priv object_id: str
+}
+
+/// Creates a `Container` handle for Durable Object `object_id`.
+pub fn Container.new(object_id: str) -> Container {
+    Container { object_id: object_id.clone() }
+}
+
+/// Returns `true` if the container is currently running.
+pub fn Container.running(c: Container) -> bool needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireContainerReq, worker_sys.WireBool>(
+        worker_sys.OP_CONTAINER_RUNNING,
+        worker_sys.WireContainerReq { object_id: c.object_id.clone() },
+    )?
+    w.value
+}
+
+/// Starts the container with `opts`.
+pub fn Container.start(c: Container, opts: ContainerStartupOptions) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireContainerReq, worker_sys.WireAck>(
+        worker_sys.OP_CONTAINER_START,
+        worker_sys.WireContainerReq {
+            object_id: c.object_id.clone()
+            entrypoint: opts.entrypoint.clone()
+            enable_internet: opts.enable_internet
+            env: opts.env.clone()
+        },
+    )?
+}
+
+/// Waits until the container exits.
+pub fn Container.wait_for_exit(c: Container) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireContainerReq, worker_sys.WireAck>(
+        worker_sys.OP_CONTAINER_WAIT_EXIT,
+        worker_sys.WireContainerReq { object_id: c.object_id.clone() },
+    )?
+}
+
+/// Destroys the container with an optional reason.
+pub fn Container.destroy(c: Container, reason: str = "") needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireContainerReq, worker_sys.WireAck>(
+        worker_sys.OP_CONTAINER_DESTROY,
+        worker_sys.WireContainerReq { object_id: c.object_id.clone(), reason: reason.clone() },
+    )?
+}
+
+/// Sends POSIX signal `signo` to the container's entrypoint process.
+pub fn Container.signal(c: Container, signo: i32) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireContainerReq, worker_sys.WireAck>(
+        worker_sys.OP_CONTAINER_SIGNAL,
+        worker_sys.WireContainerReq { object_id: c.object_id.clone(), signal: signo },
+    )?
+}
+
+/// Sends an HTTP request directly to TCP `port` inside the container.
+pub fn Container.fetch_tcp_port(c: Container, port: u16, req: Request) -> Response needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireContainerReq, worker_sys.WireFetchResp>(
+        worker_sys.OP_CONTAINER_TCP_FETCH,
+        worker_sys.WireContainerReq {
+            object_id: c.object_id.clone()
+            port
+            request: req.to_wire("", "")
+        },
+    )?
+    Response.from_wire(w)?
+}
+
+/// Handle to a Cloudflare Hyperdrive database acceleration binding.
+@derive(Eq, Show)
+pub struct Hyperdrive {
+    priv binding: str
+    priv info: worker_sys.WireHyperdriveInfo
+}
+
+/// Resolves a `Hyperdrive` binding's connection parameters from the host environment.
+pub fn Hyperdrive.load(binding: str) -> Hyperdrive needs { worker_sys.Host } fails { Error } {
+    let info = host_call<worker_sys.WireName, worker_sys.WireHyperdriveInfo>(
+        worker_sys.OP_HYPERDRIVE_INFO,
+        worker_sys.WireName { name: binding.clone() },
+    )?
+    Hyperdrive { binding: binding.clone(), info }
+}
+
+/// Returns the PostgreSQL/MySQL connection URI.
+pub fn Hyperdrive.connection_string(h: Hyperdrive) -> str { h.info.connection_string.clone() }
+pub fn Hyperdrive.host(h: Hyperdrive) -> str { h.info.host.clone() }
+pub fn Hyperdrive.port(h: Hyperdrive) -> u16 { h.info.port }
+pub fn Hyperdrive.user(h: Hyperdrive) -> str { h.info.user.clone() }
+pub fn Hyperdrive.password(h: Hyperdrive) -> str { h.info.password.clone() }
+pub fn Hyperdrive.database(h: Hyperdrive) -> str { h.info.database.clone() }
+
+/// Opens a TCP `Socket` connected through this `Hyperdrive` pool.
+pub fn Hyperdrive.connect(h: Hyperdrive) -> Socket needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireSocketConnectReq, worker_sys.WireSocketId>(
+        worker_sys.OP_SOCKET_CONNECT,
+        worker_sys.WireSocketConnectReq {
+            hostname: h.info.host.clone()
+            port: h.info.port
+            hyperdrive_binding: h.binding.clone()
+        },
+    )?
+    Socket { socket_id: w.socket_id }
+}

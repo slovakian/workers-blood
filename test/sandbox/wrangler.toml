@@ -1,0 +1,38 @@
+name = "worker-sandbox-blood"
+main = "build/index.js"
+compatibility_date = "2025-09-23"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "KV"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "sandbox-bucket"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "sandbox-db"
+database_id = "sandbox-db"
+
+[durable_objects]
+bindings = [
+  { name = "COUNTER", class_name = "Counter" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Counter"]
+
+[[queues.producers]]
+queue = "jobs"
+binding = "JOBS"
+
+[[queues.consumers]]
+queue = "jobs"
+
+[vars]
+GREETING = "hello-blood"
+
+[build]
+command = "../../build/worker-build --release"

@@ -1,0 +1,46 @@
+/// Durable Object counter Worker with persistent storage and alarm handling.
+namespace example_durable_counter
+
+@derive(std.Json, Eq, Show)
+priv struct CounterResp {
+    name: str
+    count: i64
+}
+
+priv fn handle_fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Response needs { worker_sys.Host } fails { worker.Error } {
+    let room = req.query_param("name")? ?? "default"
+    let ns = env.durable_object("COUNTER")?
+    let stub = ns.get_by_name(room)?
+    stub.fetch_with_str("https://counter.internal/increment")?
+}
+
+priv fn handle_counter_fetch(state: worker.DurableState, _env: worker.Env, _req: worker.Request) -> worker.Response needs { worker_sys.Host } fails { worker.Error } {
+    let storage = state.storage()
+    let cur = storage.get<i64>("count")? ?? 0
+    let next = cur + 1
+    storage.put<i64>("count", next)?
+    worker.Response.from_json<CounterResp>(CounterResp {
+        name: state.id().name() ?? state.id().to_string()
+        count: next
+    })?
+}
+
+priv fn handle_counter_alarm(state: worker.DurableState, _env: worker.Env) -> worker.Response needs { worker_sys.Host } fails { worker.Error } {
+    state.storage().put<i64>("count", 0)?
+    worker.Response.ok("reset")?
+}
+
+@export("wb_fetch")
+pub fn wb_fetch(raw_req: [u8]) -> i32 needs { worker_wasm.WasmBridge } {
+    provide { worker_wasm.Host } { worker_wasm.run_export(raw_req) { json => worker.dispatch_fetch(json, true, { move req, env, ctx => try handle_fetch(req, env, ctx) }) } }
+}
+
+@export("wb_do_Counter_fetch")
+pub fn wb_do_counter_fetch(raw_req: [u8]) -> i32 needs { worker_wasm.WasmBridge } {
+    provide { worker_wasm.Host } { worker_wasm.run_export(raw_req) { json => worker.dispatch_durable_fetch(json, { st, env, move req => try handle_counter_fetch(st, env, req) }) } }
+}
+
+@export("wb_do_Counter_alarm")
+pub fn wb_do_counter_alarm(raw_obj: [u8]) -> i32 needs { worker_wasm.WasmBridge } {
+    provide { worker_wasm.Host } { worker_wasm.run_export(raw_obj) { json => worker.dispatch_durable_alarm(json, { st, env => try handle_counter_alarm(st, env) }) } }
+}

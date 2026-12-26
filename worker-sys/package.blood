@@ -1,0 +1,7 @@
+/// Low-level Cloudflare Workers host wire protocol, typed `Host` service, and
+/// stateful in-memory Workers simulator (`Host.Memory`) for deterministic testing.
+Package {
+    name: "worker_sys"
+    version: "0.1.0"
+    caps: []
+}

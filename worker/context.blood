@@ -1,0 +1,46 @@
+/// Cloudflare Workers `ExecutionContext` (`Context`) ported from `workers-rs/worker/src/context.rs`.
+namespace worker
+
+/// Execution context passed to fetch, queue, email, and connect handlers.
+@derive(Eq, Show)
+pub struct Context {
+    priv raw_props_json: str = "{}"
+}
+
+/// Creates a default `Context`.
+pub fn Context.new() -> Context {
+    Context { raw_props_json: "{}" }
+}
+
+/// Creates a `Context` with pre-populated `props` JSON from the inbound event envelope.
+pub fn Context.with_props_json(props_json: str) -> Context {
+    Context { raw_props_json: props_json.clone() }
+}
+
+/// Registers background work with `ctx.waitUntil(...)` in the Workers runtime.
+pub fn Context.wait_until(_ctx: Context, label: str) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireWaitUntilReq, worker_sys.WireAck>(
+        worker_sys.OP_CTX_WAIT_UNTIL,
+        worker_sys.WireWaitUntilReq { label: label.clone() },
+    )?
+}
+
+/// Signals the Workers runtime to fail open and proxy the original request on an unhandled exception.
+pub fn Context.pass_through_on_exception(_ctx: Context) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireAck, worker_sys.WireAck>(
+        worker_sys.OP_CTX_PASS_THROUGH,
+        worker_sys.WireAck { ok: true },
+    )?
+}
+
+/// Decodes custom `ctx.props` passed by a service binding or Worker entrypoint.
+pub fn Context.props<T: std.Json>(ctx: Context) -> T needs { worker_sys.Host } fails { Error } {
+    let raw = if ctx.raw_props_json != "{}" && !ctx.raw_props_json.is_empty() {
+        ctx.raw_props_json.clone()
+    } else {
+        host_call_raw(worker_sys.OP_CTX_PROPS, "{}")?
+    }
+    std.json.decode<T>(raw) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode ctx.props" }
+    }
+}

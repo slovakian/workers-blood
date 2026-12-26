@@ -1,0 +1,147 @@
+/// `ByteStream`, `FixedLengthStream`, and `DigestStream` (`workers-rs/worker/src/{streams,crypto}.rs`).
+namespace worker
+
+// ── Streams ─────────────────────────────────────────────────────────────────
+
+/// In-memory chunked byte stream supporting pull iteration and collection to `Vec<u8>`.
+@derive(Eq, Show)
+pub struct ByteStream {
+    priv chunks: Vec<Vec<u8>> = []
+    priv index: u64 = 0u64
+}
+
+/// Creates a `ByteStream` from a single byte vector.
+pub fn ByteStream.from_bytes(move data: Vec<u8>) -> ByteStream {
+    if data.is_empty() { return ByteStream { chunks: [], index: 0u64 } }
+    ByteStream { chunks: [move data], index: 0u64 }
+}
+
+/// Creates a `ByteStream` from a sequence of byte chunks.
+pub fn ByteStream.from_chunks(move chunks: Vec<Vec<u8>>) -> ByteStream {
+    ByteStream { chunks, index: 0u64 }
+}
+
+/// Pulls the next chunk from `s`, or `.None` when exhausted.
+pub fn ByteStream.next(mut s: ByteStream) -> Option<Vec<u8>> {
+    if s.index >= s.chunks.len() { return .None }
+    let chunk = s.chunks[s.index].clone()
+    s.index += 1u64
+    .Some(chunk)
+}
+
+/// Consumes all remaining chunks in `s` into a contiguous `Vec<u8>`.
+pub fn ByteStream.collect(mut s: ByteStream) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while s.index < s.chunks.len() {
+        for b in s.chunks[s.index] { out.push(b) }
+        s.index += 1u64
+    }
+    out
+}
+
+/// Exact-length byte stream matching Cloudflare Workers' `FixedLengthStream` semantics.
+@derive(Eq, Show)
+pub struct FixedLengthStream {
+    priv expected_len: u64
+    priv buf: Vec<u8> = []
+}
+
+/// Creates a `FixedLengthStream` requiring exactly `expected_len` bytes before `finish()`.
+pub fn FixedLengthStream.new(expected_len: u64) -> FixedLengthStream {
+    FixedLengthStream { expected_len, buf: Vec.with_capacity<u8>(expected_len) }
+}
+
+/// Writes `chunk` into `s`, failing if total written bytes would exceed `expected_len`.
+pub fn FixedLengthStream.write(mut s: FixedLengthStream, chunk: [u8]) fails { Error } {
+    if s.buf.len() + chunk.len() > s.expected_len {
+        fail Error.Http { message: "FixedLengthStream exceeded expected byte length ${s.expected_len}" }
+    }
+    for b in chunk { s.buf.push(b) }
+}
+
+/// Returns the expected byte count.
+pub fn FixedLengthStream.expected_len(s: FixedLengthStream) -> u64 { s.expected_len }
+
+/// Returns the number of bytes written so far.
+pub fn FixedLengthStream.written_len(s: FixedLengthStream) -> u64 { s.buf.len() }
+
+/// Finalizes `s` and returns the accumulated bytes, failing if fewer than `expected_len` bytes were written.
+pub fn FixedLengthStream.finish(move s: FixedLengthStream) -> Vec<u8> fails { Error } {
+    if s.buf.len() != s.expected_len {
+        fail Error.Http {
+            message: "FixedLengthStream ended early: wrote ${s.buf.len()} of ${s.expected_len} bytes"
+        }
+    }
+    s.buf
+}
+
+// ── Crypto DigestStream ─────────────────────────────────────────────────────
+
+/// Hash algorithms supported by `DigestStream` (matching `workers-rs/worker/src/crypto.rs`).
+@derive(Copy, Eq, Show)
+pub enum DigestAlgorithm {
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+}
+
+/// Streaming cryptographic digest computed directly in pure Blood (`std.crypto`).
+@derive(Eq, Show)
+pub struct DigestStream {
+    priv algorithm: DigestAlgorithm
+    priv data: Vec<u8> = []
+}
+
+/// Creates a new `DigestStream` for `algorithm`.
+pub fn DigestStream.new(algorithm: DigestAlgorithm) -> DigestStream {
+    DigestStream { algorithm, data: [] }
+}
+
+/// Appends bytes to `stream`.
+pub fn DigestStream.write(mut stream: DigestStream, chunk: [u8]) {
+    for b in chunk { stream.data.push(b) }
+}
+
+/// Appends a UTF-8 string to `stream`.
+pub fn DigestStream.write_str(mut stream: DigestStream, text: str) {
+    let raw = std.bytes.of_str(text)
+    stream.write(raw.view_of())
+}
+
+/// Finalizes and returns the raw digest bytes.
+pub fn DigestStream.digest(stream: DigestStream) -> Vec<u8> {
+    let view = stream.data.view_of()
+    match stream.algorithm {
+        .Sha1 => {
+            let d = std.crypto.sha1(view)
+            let out: Vec<u8> = []
+            for i in 0u64..20u64 { out.push(d[i]) }
+            out
+        }
+        .Sha256 => {
+            let d = std.crypto.sha256(view)
+            let out: Vec<u8> = []
+            for i in 0u64..32u64 { out.push(d[i]) }
+            out
+        }
+        .Sha384 => {
+            let d = std.crypto.sha384(view)
+            let out: Vec<u8> = []
+            for i in 0u64..48u64 { out.push(d[i]) }
+            out
+        }
+        .Sha512 => {
+            let d = std.crypto.sha512(view)
+            let out: Vec<u8> = []
+            for i in 0u64..64u64 { out.push(d[i]) }
+            out
+        }
+    }
+}
+
+/// Finalizes and returns the lowercase hexadecimal digest string.
+pub fn DigestStream.digest_hex(stream: DigestStream) -> str {
+    let raw = stream.digest()
+    std.enc.hex_str(raw.view_of())
+}

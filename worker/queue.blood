@@ -1,0 +1,218 @@
+/// Cloudflare Queues producer and consumer bindings (`Queue`, `MessageBatch`, `Message`, `QueueMetrics`)
+/// ported from `workers-rs/worker/src/queue.rs`.
+namespace worker
+
+/// Serialization format of a queued message body.
+@derive(Copy, Eq, Show)
+pub enum QueueContentType {
+    Json
+    Text
+    V8
+}
+
+/// Returns the Cloudflare Queues wire string for `ct`.
+pub fn QueueContentType.as_str(ct: QueueContentType) -> str {
+    match ct {
+        .Json => "json"
+        .Text => "text"
+        .V8 => "v8"
+    }
+}
+
+/// Optional per-message delivery settings.
+@derive(Copy, Eq, Show)
+pub struct QueueSendOptions {
+    pub content_type: QueueContentType = .Json
+    pub delay_seconds: Option<u32> = .None
+}
+
+/// Optional retry backoff settings for `Message.retry_with_options` and `MessageBatch.retry_all_with_options`.
+@derive(Copy, Eq, Show)
+pub struct QueueRetryOptions {
+    pub delay_seconds: Option<u32> = .None
+}
+
+/// Backlog metrics returned by `Queue.metrics`.
+@derive(Copy, Eq, Show)
+pub struct QueueMetrics {
+    pub backlog_count: u64
+    pub backlog_bytes: u64
+    pub oldest_message_timestamp: Option<Date>
+}
+
+/// One queued message ready to send in `Queue.send_batch`.
+@derive(Eq, Show)
+pub struct BatchMessage {
+    pub body_json: str
+    pub options: QueueSendOptions = QueueSendOptions {}
+}
+
+/// Builds a `BatchMessage` from a JSON-serializable payload.
+pub fn BatchMessage.json<T: std.Json>(body: T, options: QueueSendOptions = QueueSendOptions {}) -> BatchMessage {
+    BatchMessage { body_json: std.json.encode<T>(body), options }
+}
+
+/// Handle to a Cloudflare Queue producer binding (`env.queue("MY_QUEUE")`).
+@derive(Eq, Show)
+pub struct Queue {
+    priv binding: str
+}
+
+/// Creates a `Queue` handle for `binding`.
+pub fn Queue.new(binding: str) -> Queue {
+    Queue { binding: binding.clone() }
+}
+
+/// Enqueues a single JSON-serializable message onto `q`.
+pub fn Queue.send<T: std.Json>(q: Queue, body: T) needs { worker_sys.Host } fails { Error } {
+    q.send_with_options<T>(body, QueueSendOptions {})?
+}
+
+/// Enqueues a single JSON-serializable message with explicit delivery options.
+pub fn Queue.send_with_options<T: std.Json>(q: Queue, body: T, opts: QueueSendOptions) needs { worker_sys.Host } fails { Error } {
+    let delay = opts.delay_seconds ?? 0u32
+    let _ = host_call<worker_sys.WireQueueSendReq, worker_sys.WireAck>(
+        worker_sys.OP_QUEUE_SEND,
+        worker_sys.WireQueueSendReq {
+            binding: q.binding.clone()
+            body_json: std.json.encode<T>(body)
+            content_type: opts.content_type.as_str()
+            delay_seconds: delay
+            has_delay: opts.delay_seconds.is_some()
+        },
+    )?
+}
+
+/// Enqueues a batch of messages in one operation.
+pub fn Queue.send_batch(q: Queue, messages: Vec<BatchMessage>, delay_seconds: Option<u32> = .None) needs { worker_sys.Host } fails { Error } {
+    let wire_msgs: Vec<worker_sys.WireQueueSendReq> = []
+    for m in messages {
+        wire_msgs.push(worker_sys.WireQueueSendReq {
+            binding: q.binding.clone()
+            body_json: m.body_json.clone()
+            content_type: m.options.content_type.as_str()
+            delay_seconds: m.options.delay_seconds ?? 0u32
+            has_delay: m.options.delay_seconds.is_some()
+        })
+    }
+    let _ = host_call<worker_sys.WireQueueBatchReq, worker_sys.WireAck>(
+        worker_sys.OP_QUEUE_SEND_BATCH,
+        worker_sys.WireQueueBatchReq {
+            binding: q.binding.clone()
+            messages: wire_msgs
+            delay_seconds: delay_seconds ?? 0u32
+            has_delay: delay_seconds.is_some()
+        },
+    )?
+}
+
+/// Queries live backlog metrics for `q`.
+pub fn Queue.metrics(q: Queue) -> QueueMetrics needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireName, worker_sys.WireQueueMetricsResp>(
+        worker_sys.OP_QUEUE_METRICS,
+        worker_sys.WireName { name: q.binding.clone() },
+    )?
+    QueueMetrics {
+        backlog_count: w.backlog_count
+        backlog_bytes: w.backlog_bytes
+        oldest_message_timestamp: if w.has_oldest { .Some(Date.from_millis(w.oldest_message_timestamp_ms)) } else { .None }
+    }
+}
+
+// ── Consumer Types ──────────────────────────────────────────────────────────
+
+/// One consumed message inside a `MessageBatch`.
+@derive(Eq, Show)
+pub struct RawMessage {
+    pub id: str
+    pub timestamp: Date
+    pub attempts: u32
+    pub body_json: str
+    priv queue_name: str
+}
+
+/// Decodes the raw JSON body of `msg` into typed `T`.
+pub fn RawMessage.body<T: std.Json>(msg: RawMessage) -> T fails { Error } {
+    std.json.decode<T>(msg.body_json) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode queue message ${msg.id}" }
+    }
+}
+
+/// Acknowledges successful processing of `msg`.
+pub fn RawMessage.ack(msg: RawMessage) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireQueueActionReq, worker_sys.WireAck>(
+        worker_sys.OP_QUEUE_ACK,
+        worker_sys.WireQueueActionReq { queue: msg.queue_name.clone(), message_id: msg.id.clone() },
+    )?
+}
+
+/// Schedules `msg` for retry with optional delay backoff.
+pub fn RawMessage.retry_with_options(msg: RawMessage, opts: QueueRetryOptions) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireQueueActionReq, worker_sys.WireAck>(
+        worker_sys.OP_QUEUE_RETRY,
+        worker_sys.WireQueueActionReq {
+            queue: msg.queue_name.clone()
+            message_id: msg.id.clone()
+            delay_seconds: opts.delay_seconds ?? 0u32
+            has_delay: opts.delay_seconds.is_some()
+        },
+    )?
+}
+
+/// Schedules `msg` for immediate retry.
+pub fn RawMessage.retry(msg: RawMessage) needs { worker_sys.Host } fails { Error } {
+    msg.retry_with_options(QueueRetryOptions {})?
+}
+
+/// Batch of messages delivered to a Cloudflare Queues consumer handler.
+@derive(Eq, Show)
+pub struct MessageBatch {
+    priv queue_name: str
+    priv raw_messages: Vec<RawMessage>
+}
+
+/// Constructs a `MessageBatch` from an inbound wire envelope.
+pub fn MessageBatch.from_wire(wire: worker_sys.WireInboundQueue) -> MessageBatch {
+    let msgs: Vec<RawMessage> = []
+    for m in wire.messages {
+        msgs.push(RawMessage {
+            id: m.id.clone()
+            timestamp: Date.from_millis(m.timestamp_ms)
+            attempts: m.attempts
+            body_json: m.body_json.clone()
+            queue_name: wire.queue.clone()
+        })
+    }
+    MessageBatch { queue_name: wire.queue.clone(), raw_messages: msgs }
+}
+
+/// Returns the name of the queue that produced this batch.
+pub fn MessageBatch.queue(b: MessageBatch) -> str { b.queue_name.clone() }
+
+/// Returns all raw messages in this batch.
+pub fn MessageBatch.messages(b: MessageBatch) -> Vec<RawMessage> { b.raw_messages.clone() }
+
+/// Acknowledges every message in `b`.
+pub fn MessageBatch.ack_all(b: MessageBatch) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireQueueActionReq, worker_sys.WireAck>(
+        worker_sys.OP_QUEUE_ACK_ALL,
+        worker_sys.WireQueueActionReq { queue: b.queue_name.clone() },
+    )?
+}
+
+/// Retries every message in `b` with optional backoff.
+pub fn MessageBatch.retry_all_with_options(b: MessageBatch, opts: QueueRetryOptions) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireQueueActionReq, worker_sys.WireAck>(
+        worker_sys.OP_QUEUE_RETRY_ALL,
+        worker_sys.WireQueueActionReq {
+            queue: b.queue_name.clone()
+            delay_seconds: opts.delay_seconds ?? 0u32
+            has_delay: opts.delay_seconds.is_some()
+        },
+    )?
+}
+
+/// Retries every message in `b` immediately.
+pub fn MessageBatch.retry_all(b: MessageBatch) needs { worker_sys.Host } fails { Error } {
+    b.retry_all_with_options(QueueRetryOptions {})?
+}

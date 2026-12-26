@@ -1,0 +1,414 @@
+/// Pure Blood WIT parser (with Bpack-style line/column diagnostics) and RPC client code generator.
+namespace worker_codegen
+
+/// Source-located WIT parse or codegen error.
+@derive(Eq, Show)
+pub struct WitError {
+    pub line: u64
+    pub col: u64
+    pub message: str
+}
+
+/// Supported primitive WIT types (matching `workers-rs/worker-codegen/src/wit.rs`).
+@derive(Copy, Eq, Show)
+pub enum WitType {
+    Bool
+    U8
+    U16
+    U32
+    U64
+    S8
+    S16
+    S32
+    S64
+    F32
+    F64
+    Char
+    String
+}
+
+/// Returns the Blood type spelling for `ty`.
+pub fn WitType.to_blood(ty: WitType) -> str {
+    match ty {
+        .Bool => "bool"
+        .U8 => "u8"
+        .U16 => "u16"
+        .U32 => "u32"
+        .U64 => "u64"
+        .S8 => "i8"
+        .S16 => "i16"
+        .S32 => "i32"
+        .S64 => "i64"
+        .F32 => "f32"
+        .F64 => "f64"
+        .Char => "u32"
+        .String => "str"
+    }
+}
+
+/// Parses a WIT primitive type name.
+pub fn WitType.parse(name: str, line: u64, col: u64) -> WitType fails { WitError } {
+    if name == "bool" { return .Bool }
+    if name == "u8" { return .U8 }
+    if name == "u16" { return .U16 }
+    if name == "u32" { return .U32 }
+    if name == "u64" { return .U64 }
+    if name == "s8" { return .S8 }
+    if name == "s16" { return .S16 }
+    if name == "s32" { return .S32 }
+    if name == "s64" { return .S64 }
+    if name == "f32" { return .F32 }
+    if name == "f64" { return .F64 }
+    if name == "char" { return .Char }
+    if name == "string" { return .String }
+    fail WitError { line, col, message: "Unsupported type: `${name}`" }
+}
+
+/// One typed parameter in a WIT function signature.
+@derive(Eq, Show)
+pub struct WitParam {
+    pub name: str
+    pub ty: WitType
+}
+
+/// One parsed WIT function declaration.
+@derive(Eq, Show)
+pub struct WitFunc {
+    pub name: str
+    pub params: Vec<WitParam>
+    pub result: WitType
+}
+
+/// One parsed WIT `interface` block.
+@derive(Eq, Show)
+pub struct WitInterface {
+    pub name: str
+    pub funcs: Vec<WitFunc>
+}
+
+/// Parsed WIT document containing an optional package header and interfaces.
+@derive(Eq, Show)
+pub struct WitDocument {
+    pub package_name: str = ""
+    pub interfaces: Vec<WitInterface> = []
+}
+
+// ── Identifier Case Conversions ─────────────────────────────────────────────
+
+priv fn to_upper_ascii(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Converts kebab-case (`add-numbers`) to `snake_case` (`add_numbers`).
+pub fn to_snake_case(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '-' { out.push_byte('_') } else { out.push_byte(to_lower_ascii(b)) }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+/// Converts kebab-case (`add-numbers`) to `PascalCase` (`AddNumbers`).
+pub fn to_pascal_case(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cap_next = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '-' || b == '_' {
+            cap_next = true
+        } else if cap_next {
+            out.push_byte(to_upper_ascii(b))
+            cap_next = false
+        } else {
+            out.push_byte(to_lower_ascii(b))
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+/// Converts kebab-case (`add-numbers`) to `camelCase` (`addNumbers`).
+pub fn to_camel_case(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cap_next = false
+    let started = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '-' || b == '_' {
+            if started { cap_next = true }
+        } else if cap_next {
+            out.push_byte(to_upper_ascii(b))
+            cap_next = false
+            started = true
+        } else {
+            out.push_byte(to_lower_ascii(b))
+            started = true
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+// ── WIT Lexer & Recursive-Descent Parser ────────────────────────────────────
+
+@derive(Eq, Show)
+priv struct Token {
+    kind: str
+    text: str
+    line: u64
+    col: u64
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv struct Lexer {
+    src: str
+    i: u64 = 0u64
+    line: u64 = 1u64
+    col: u64 = 1u64
+}
+
+priv fn is_punct_byte(b: u8) -> bool {
+    b == '{' || b == '}' || b == '(' || b == ')' || b == ':' || b == ';'
+        || b == ',' || b == '/' || b == '@' || b == '.' || b == '<' || b == '>'
+}
+
+priv fn Lexer.skip_block_comment(mut lx: Lexer) fails { WitError } {
+    let start_line = lx.line
+    let start_col = lx.col
+    let n = lx.src.len()
+    lx.i += 2u64
+    lx.col += 2u64
+    while lx.i + 1u64 < n {
+        if lx.src.byte(lx.i) == '*' && lx.src.byte(lx.i + 1u64) == '/' {
+            lx.i += 2u64
+            lx.col += 2u64
+            return
+        }
+        if lx.src.byte(lx.i) == '\n' { lx.line += 1u64; lx.col = 1u64 } else { lx.col += 1u64 }
+        lx.i += 1u64
+    }
+    fail WitError { line: start_line, col: start_col, message: "unterminated block comment" }
+}
+
+priv fn Lexer.skip_ws_and_comments(mut lx: Lexer) fails { WitError } {
+    let n = lx.src.len()
+    while lx.i < n {
+        let b = lx.src.byte(lx.i)
+        if b == ' ' || b == '\t' || b == '\r' {
+            lx.i += 1u64; lx.col += 1u64; continue
+        }
+        if b == '\n' {
+            lx.i += 1u64; lx.line += 1u64; lx.col = 1u64; continue
+        }
+        if b == '/' && lx.i + 1u64 < n && lx.src.byte(lx.i + 1u64) == '/' {
+            while lx.i < n && lx.src.byte(lx.i) != '\n' { lx.i += 1u64; lx.col += 1u64 }
+            continue
+        }
+        if b == '/' && lx.i + 1u64 < n && lx.src.byte(lx.i + 1u64) == '*' {
+            lx.skip_block_comment()?
+            continue
+        }
+        break
+    }
+}
+
+priv fn Lexer.next_token(mut lx: Lexer) -> Token fails { WitError } {
+    let n = lx.src.len()
+    let b = lx.src.byte(lx.i)
+    let line = lx.line
+    let col = lx.col
+    if b == '-' && lx.i + 1u64 < n && lx.src.byte(lx.i + 1u64) == '>' {
+        lx.i += 2u64; lx.col += 2u64
+        return Token { kind: "->", text: "->", line, col }
+    }
+    if is_punct_byte(b) {
+        let ch = lx.src[lx.i..lx.i + 1u64].clone()
+        lx.i += 1u64; lx.col += 1u64
+        return Token { kind: ch.clone(), text: ch, line, col }
+    }
+    if is_ident_byte(b) {
+        let start = lx.i
+        while lx.i < n && is_ident_byte(lx.src.byte(lx.i)) { lx.i += 1u64; lx.col += 1u64 }
+        return Token { kind: "ident", text: lx.src[start..lx.i].clone(), line, col }
+    }
+    fail WitError { line, col, message: "unexpected character in WIT source" }
+}
+
+priv fn lex_wit(src: str) -> Vec<Token> fails { WitError } {
+    let lx = Lexer { src: src.clone() }
+    let toks: Vec<Token> = []
+    while lx.i < lx.src.len() {
+        lx.skip_ws_and_comments()?
+        if lx.i >= lx.src.len() { break }
+        toks.push(lx.next_token()?)
+    }
+    toks
+}
+
+priv struct Parser {
+    toks: Vec<Token>
+    pos: u64 = 0u64
+}
+
+priv fn Parser.eof(p: Parser) -> bool { p.pos >= p.toks.len() }
+
+priv fn Parser.peek(p: Parser) -> Option<Token> {
+    if p.pos >= p.toks.len() { .None } else { .Some(p.toks[p.pos].clone()) }
+}
+
+priv fn Parser.next(mut p: Parser) -> Token fails { WitError } {
+    if p.pos >= p.toks.len() {
+        fail WitError { line: 0u64, col: 0u64, message: "unexpected end of WIT input" }
+    }
+    let t = p.toks[p.pos].clone()
+    p.pos += 1u64
+    t
+}
+
+priv fn Parser.expect(mut p: Parser, kind: str) -> Token fails { WitError } {
+    let t = p.next()?
+    if t.kind != kind {
+        fail WitError { line: t.line, col: t.col, message: "expected `${kind}`, found `${t.text}`" }
+    }
+    t
+}
+
+priv fn parse_func(mut p: Parser) -> WitFunc fails { WitError } {
+    let name_tok = p.expect("ident")?
+    let _ = p.expect(":")?
+    let func_kw = p.expect("ident")?
+    if func_kw.text != "func" {
+        fail WitError { line: func_kw.line, col: func_kw.col, message: "expected `func`, found `${func_kw.text}`" }
+    }
+    let _ = p.expect("(")?
+    let params: Vec<WitParam> = []
+    while p.peek() is .Some(t) && t.kind != ")" {
+        let pname = p.expect("ident")?
+        let _ = p.expect(":")?
+        let pty_tok = p.expect("ident")?
+        let pty = WitType.parse(pty_tok.text, pty_tok.line, pty_tok.col)?
+        params.push(WitParam { name: pname.text, ty: pty })
+        if p.peek() is .Some(sep) && sep.kind == "," {
+            let _ = p.next()?
+        }
+    }
+    let _ = p.expect(")")?
+    if p.peek() is .Some(arrow) && arrow.kind == "->" {
+        let _ = p.next()?
+        let ret_tok = p.expect("ident")?
+        let ret_ty = WitType.parse(ret_tok.text, ret_tok.line, ret_tok.col)?
+        let _ = p.expect(";")?
+        return WitFunc { name: name_tok.text, params, result: ret_ty }
+    }
+    fail WitError { line: name_tok.line, col: name_tok.col, message: "Unsupported return type: void" }
+}
+
+priv fn parse_interface(mut p: Parser) -> WitInterface fails { WitError } {
+    let name_tok = p.expect("ident")?
+    let _ = p.expect("{")?
+    let funcs: Vec<WitFunc> = []
+    while p.peek() is .Some(t) && t.kind != "}" {
+        funcs.push(parse_func(mut p)?)
+    }
+    let _ = p.expect("}")?
+    WitInterface { name: name_tok.text, funcs }
+}
+
+priv fn parse_package_header(mut p: Parser) -> str fails { WitError } {
+    let out = ""
+    while p.peek() is .Some(t) && t.kind != ";" {
+        out.push(t.text)
+        let _ = p.next()?
+    }
+    let _ = p.expect(";")?
+    out
+}
+
+/// Parses a WIT document string into a typed `WitDocument`.
+pub fn parse_wit(src: str) -> WitDocument fails { WitError } {
+    let toks = lex_wit(src)?
+    let p = Parser { toks }
+    let doc = WitDocument {}
+    while !p.eof() {
+        let kw = p.expect("ident")?
+        if kw.text == "package" {
+            doc.package_name = parse_package_header(mut p)?
+        } else if kw.text == "interface" {
+            doc.interfaces.push(parse_interface(mut p)?)
+        } else {
+            fail WitError { line: kw.line, col: kw.col, message: "unexpected top-level WIT item `${kw.text}`" }
+        }
+    }
+    doc
+}
+
+// ── Blood RPC Code Generation ───────────────────────────────────────────────
+
+priv fn emit_interface_blood(iface: WitInterface, mut out: str) {
+    let pascal = to_pascal_case(iface.name)
+    let svc = "${pascal}Service"
+    out.push("/// Generated Cloudflare Workers RPC client for WIT interface `${iface.name}`.\n")
+    out.push("pub struct ${svc} {\n")
+    out.push("    priv fetcher: Option<worker.Fetcher> = .None\n")
+    out.push("    priv stub: Option<worker.Stub> = .None\n")
+    out.push("}\n\n")
+    out.push("/// Wraps a `worker.Fetcher` service binding as a `${svc}` RPC client.\n")
+    out.push("pub fn ${svc}.from_fetcher(move f: worker.Fetcher) -> ${svc} {\n")
+    out.push("    ${svc} { fetcher: .Some(f), stub: .None }\n")
+    out.push("}\n\n")
+    out.push("/// Wraps a Durable Object `worker.Stub` as a `${svc}` RPC client.\n")
+    out.push("pub fn ${svc}.from_stub(move s: worker.Stub) -> ${svc} {\n")
+    out.push("    ${svc} { fetcher: .None, stub: .Some(s) }\n")
+    out.push("}\n\n")
+    for func in iface.funcs {
+        emit_method_blood(svc, func, mut out)
+    }
+}
+
+priv fn emit_method_blood(svc: str, func: WitFunc, mut out: str) {
+    let method_snake = to_snake_case(func.name)
+    let method_camel = to_camel_case(func.name)
+    let ret_ty = func.result.to_blood()
+    out.push("/// Invokes remote Workers RPC method `${method_camel}`.\n")
+    out.push("pub fn ${svc}.${method_snake}(svc: ${svc}")
+    for param in func.params {
+        let pname = to_snake_case(param.name)
+        out.push(", ${pname}: ${param.ty.to_blood()}")
+    }
+    out.push(") -> ${ret_ty} needs { worker_sys.Host } fails { worker.Error } {\n")
+    out.push("    let parts: Vec<str> = []\n")
+    for param in func.params {
+        let pname = to_snake_case(param.name)
+        let pty = param.ty.to_blood()
+        out.push("    parts.push(std.json.encode<${pty}>(${pname}))\n")
+    }
+    out.push("    let args_json = \"[$${std.text.join(parts, \",\")}]\"\n")
+    out.push("    if svc.fetcher is .Some(f) {\n")
+    out.push("        return f.rpc_call<${ret_ty}>(\"${method_camel}\", args_json)?\n")
+    out.push("    }\n")
+    out.push("    if svc.stub is .Some(s) {\n")
+    out.push("        return s.rpc_call<${ret_ty}>(\"${method_camel}\", args_json)?\n")
+    out.push("    }\n")
+    out.push("    fail worker.Error.BindingError { binding: \"${svc}\" }\n")
+    out.push("}\n\n")
+}
+
+/// Expands WIT source into a complete, formatted Blood source file under `ns`.
+pub fn expand_wit_source(src: str, ns: str = "rpc") -> str fails { WitError } {
+    let doc = parse_wit(src)?
+    let out = "// @generated by worker-codegen from WIT\n"
+    if !doc.package_name.is_empty() {
+        out.push("// WIT package: ${doc.package_name}\n")
+    }
+    out.push("namespace ${ns}\n\n")
+    for iface in doc.interfaces {
+        emit_interface_blood(iface, mut out)
+    }
+    out
+}

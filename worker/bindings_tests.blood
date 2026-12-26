@@ -1,0 +1,237 @@
+/// Comprehensive native integration tests for all Cloudflare Workers bindings
+/// using `worker_sys.Host.Memory` (zero JS runtime required).
+namespace worker
+
+@derive(std.Json, Eq, Show)
+priv struct UserRow {
+    id: i64
+    name: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct KvMeta {
+    tag: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AiPrompt {
+    prompt: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AiAnswer {
+    response: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct QueuePayload {
+    job: str
+    count: u64
+}
+
+test "KV supports put, get, metadata, bulk get, paginated list, and delete" {
+    let st = worker_sys.MemoryState.new()
+    st.add_kv("ITEMS")
+    let cell = worker_sys.MemoryCell.new(move st)
+    errdefer worker_sys.MemoryCell.close(move cell)
+    provide { worker_sys.Host.Memory(cell.handle()) } {
+        let kv = Env.new().kv("ITEMS")?
+        kv.put("a:1", "one").metadata<KvMeta>(KvMeta { tag: "first" }).expiration_ttl(300u64).execute()?
+        kv.put("a:2", "two").execute()?
+        kv.put("b:1", "three").execute()?
+
+        let with_meta = kv.get("a:1").text_with_metadata<KvMeta>()?
+        assert with_meta.value == .Some("one")
+        assert with_meta.metadata == .Some(KvMeta { tag: "first" })
+
+        let bulk = kv.get_bulk(["a:1", "missing", "a:2"]).text()?
+        assert bulk.len() == 3u64 && bulk[0].value == .Some("one") && bulk[1].value.is_none() && bulk[2].value == .Some("two")
+
+        let page1 = kv.list().prefix("a:").limit(1u64).execute()?
+        assert !page1.list_complete && page1.keys.len() == 1u64 && page1.keys[0].name == "a:1"
+        let page2 = kv.list().prefix("a:").limit(1u64).cursor(page1.cursor ?? "").execute()?
+        assert page2.list_complete && page2.keys.len() == 1u64 && page2.keys[0].name == "a:2"
+
+        kv.delete("a:1")?
+        assert kv.get("a:1").text()?.is_none()
+    }
+    let _ = worker_sys.MemoryCell.into_state(move cell)
+}
+
+test "R2 supports put, head, range get, conditional ETag, list delimiter, multipart, and delete" {
+    let st = worker_sys.MemoryState.new()
+    st.add_r2("ASSETS")
+    let cell = worker_sys.MemoryCell.new(move st)
+    errdefer worker_sys.MemoryCell.close(move cell)
+    provide { worker_sys.Host.Memory(cell.handle()) } {
+        let bucket = Env.new().bucket("ASSETS")?
+        let put_obj = bucket.put_text("docs/readme.txt", "0123456789")
+            .http_metadata(R2HttpMetadata { content_type: "text/plain" })
+            .custom_metadata_entry("author", "ada")
+            .execute()?
+        assert put_obj.size == 10u64
+
+        let head = bucket.head("docs/readme.txt")?
+        assert head.is_some()
+        let partial = bucket.get("docs/readme.txt").range(.OffsetWithLength { offset: 2u64, length: 4u64 }).execute()?
+        let .Some(pobj) = partial else { assert false; return }
+        assert pobj.text()? == .Some("2345")
+
+        let miss = bucket.get("docs/readme.txt").only_if(R2Conditional { etag_matches: "wrong" }).execute()?
+        assert miss.is_none()
+
+        let mp = bucket.create_multipart_upload("big.bin")?
+        let p1 = mp.upload_part(1u16, std.bytes.of_str("hello ").view_of())?
+        let p2 = mp.upload_part(2u16, std.bytes.of_str("r2").view_of())?
+        let done = mp.complete([p1, p2])?
+        assert done.size == 8u64
+        let fetched = bucket.get("big.bin").execute()?
+        let .Some(big) = fetched else { assert false; return }
+        assert big.text()? == .Some("hello r2")
+
+        let listed = bucket.list().delimiter("/").execute()?
+        assert listed.delimited_prefixes == ["docs/"] && listed.objects.len() == 1u64
+        bucket.delete("big.bin")?
+        assert bucket.head("big.bin")?.is_none()
+    }
+    let _ = worker_sys.MemoryCell.into_state(move cell)
+}
+
+test "D1 supports exec, prepared queries, batch, and read-replication sessions" {
+    let st = worker_sys.MemoryState.new()
+    let db_mock = worker_sys.MemoryD1Db { bookmark: "bm-42" }
+    db_mock.responses.insert(
+        "SELECT id, name FROM users WHERE id = ?",
+        worker_sys.WireD1Result {
+            success: true
+            results_json: "[{\"id\":1,\"name\":\"Grace\"}]"
+            bookmark: "bm-42"
+        },
+    )
+    st.d1.insert("DB", move db_mock)
+    let cell = worker_sys.MemoryCell.new(move st)
+    errdefer worker_sys.MemoryCell.close(move cell)
+    provide { worker_sys.Host.Memory(cell.handle()) } {
+        let db = Env.new().d1("DB")?
+        let ex = db.exec("CREATE TABLE users(id INT, name TEXT)")?
+        assert ex.count == 1u32
+        let row = db.prepare("SELECT id, name FROM users WHERE id = ?").bind([.Int { value: 1 }]).first<UserRow>()?
+        assert row == .Some(UserRow { id: 1, name: "Grace" })
+        let sess = db.with_session_constraint(.FirstPrimary)
+        assert sess.get_bookmark()? == .Some("bm-42")
+        let batch_res = db.batch([db.prepare("SELECT id, name FROM users WHERE id = ?").bind([.Int { value: 1 }])])?
+        assert batch_res.len() == 1u64 && batch_res[0].results<UserRow>()?.len() == 1u64
+    }
+    let _ = worker_sys.MemoryCell.into_state(move cell)
+}
+
+test "Durable Objects support IDs, storage, alarms, SQLite bounds, and WebSocket tags" {
+    let st = worker_sys.MemoryState.new()
+    st.add_do_namespace("COUNTER")
+    let do_mock = worker_sys.MemoryDoState {}
+    do_mock.sql_responses.insert(
+        "SELECT id, name FROM items",
+        worker_sys.WireDoSqlResp { columns: ["id", "name"], rows_json: ["{\"id\":7,\"name\":\"bolt\"}"], rows_read: 1u64 },
+    )
+    st.durable_objects.insert("obj-1", move do_mock)
+    let cell = worker_sys.MemoryCell.new(move st)
+    errdefer worker_sys.MemoryCell.close(move cell)
+    provide { worker_sys.Host.Memory(cell.handle()) } {
+        let ns = Env.new().durable_object("COUNTER")?
+        let id = ns.id_from_name("room-a")?
+        assert id.name() == .Some("room-a")
+        let stub = id.get_stub()
+        let stub_res = stub.fetch_with_str("https://do.internal/ping")?
+        assert stub_res.status_code() == 200u16
+
+        let dstate = DurableState.new("obj-1", .Some("room-a"))
+        let storage = dstate.storage()
+        storage.put<i64>("count", 41)?
+        assert storage.get<i64>("count")? == .Some(41)
+        storage.set_alarm(1700000060000)?
+        assert storage.get_alarm()? == .Some(1700000060000)
+        storage.delete_alarm()?
+        assert storage.get_alarm()?.is_none()
+
+        let cur = storage.sql().exec("SELECT id, name FROM items", [])?
+        assert cur.one<UserRow>()? == UserRow { id: 7, name: "bolt" }
+        let overflow_rejected = (try SqlValue.from_safe_i64(MAX_SAFE_SQL_INT + 1)).is_err()
+        assert overflow_rejected
+
+        dstate.accept_websocket_with_tags("ws-1", ["chat", "vip"])?
+        assert dstate.get_websockets("vip")? == ["ws-1"]
+        dstate.set_websocket_auto_response(WebSocketRequestResponsePair { request: "ping", response: "pong" })?
+        assert dstate.get_websocket_auto_response()? == .Some(WebSocketRequestResponsePair { request: "ping", response: "pong" })
+    }
+    let _ = worker_sys.MemoryCell.into_state(move cell)
+}
+
+test "Queues, Cache, Fetch, AI, RateLimiter, SecretsStore, Email, Sockets, and Spans work end-to-end" {
+    let st = worker_sys.MemoryState.new()
+    st.add_queue("JOBS")
+    st.add_rate_limiter("LIMIT", 1u64)
+    st.services.insert("AUTH")
+    st.dispatchers.insert("USER_WORKERS")
+    st.secret_stores.insert("SECRETS", .Some("top-secret"))
+    st.ai_bindings.insert("AI")
+    st.ai_mocks.insert("AI:@cf/meta/llama", "{\"response\":\"blood-fast\"}")
+    st.email_bindings.insert("MAIL")
+    st.vars.insert("ENV_NAME", "prod")
+    st.secrets.insert("API_KEY", "sk-123")
+    st.fetch_mocks.insert(
+        "https://api.example.com/status",
+        worker_sys.WireFetchResp { status: 200u16, body_b64: worker_sys.encode_b64(std.bytes.of_str("healthy").view_of()), has_body: true },
+    )
+    st.socket_reads.insert("sock-2", [worker_sys.encode_b64(std.bytes.of_str("PONG").view_of())])
+    let cell = worker_sys.MemoryCell.new(move st)
+    errdefer worker_sys.MemoryCell.close(move cell)
+    provide { worker_sys.Host.Memory(cell.handle()) } {
+        let env = Env.new()
+        assert env.var("ENV_NAME")?.to_string() == "prod"
+        assert env.secret("API_KEY")?.to_string() == "sk-123"
+
+        let q = env.queue("JOBS")?
+        q.send<QueuePayload>(QueuePayload { job: "index", count: 3u64 })?
+        assert q.metrics()?.backlog_count == 1u64
+
+        let cache = Cache.default()
+        cache.put("https://example.com/cached", Response.ok("hit")?)?
+        let cached = cache.get("https://example.com/cached")?
+        let .Some(cresp) = cached else { assert false; return }
+        assert cresp.text()? == "hit"
+        assert cache.delete("https://example.com/cached")? == .Success
+
+        let fetched = Fetch.url("https://api.example.com/status")?.send()?
+        assert fetched.text()? == "healthy"
+        let ac = AbortController.new()
+        ac.abort_with_reason("cancelled")
+        let aborted = (try Fetch.url("https://api.example.com/status")?.send_with_signal(ac.signal())).is_err()
+        assert aborted
+
+        let ai_res = env.ai("AI")?.run<AiPrompt, AiAnswer>("@cf/meta/llama", AiPrompt { prompt: "hi" })?
+        assert ai_res.response == "blood-fast"
+
+        let rl = env.rate_limiter("LIMIT")?
+        assert rl.limit("u1")?.success && !rl.limit("u1")?.success
+        assert env.secret_store("SECRETS")?.get()? == .Some("top-secret")
+
+        let sent = env.send_email("MAIL")?.send(EmailMessage { from: "a@x.test", to: ["b@x.test"], subject: "hi", text: "body" })?
+        assert !sent.message_id.is_empty()
+
+        let sock = Socket.builder().secure_transport(.StartTls).connect("db.internal", 5432u16)?
+        sock.write(std.bytes.of_str("PING").view_of())?
+        let reply = sock.read()?
+        assert reply.is_some()
+        sock.close()?
+
+        let traced = enter_span<str>("fetch_work") { sp =>
+            sp.set_attribute("http.method", .Str { value: "GET" })?
+            sp.set_status(.Ok)?
+            "done"
+        }?
+        assert traced == "done"
+    }
+    let final_st = worker_sys.MemoryCell.into_state(move cell)
+    assert final_st.sent_emails.len() == 1u64
+    assert final_st.spans.len() == 1u64 && final_st.spans[0].ended
+}

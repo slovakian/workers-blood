@@ -1,0 +1,246 @@
+/// `worker-build` CLI: compiles a Blood Worker package to `wasm32-unknown-unknown`,
+/// injects Wasm `producers` SDK metadata, inspects `.wasm` exports, and writes
+/// Cloudflare Workers ESM artifacts (`build/index.js`, `build/index_bg.js`, `build/index_bg.wasm`).
+namespace worker_build
+
+pub const VERSION: str = "0.1.0"
+
+/// Parsed CLI command for `worker-build` (Casket pattern: validate before effects).
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help
+    Version
+    Build {
+        project_dir: str
+        entry_pkg: str
+        out_dir: str
+        release: bool
+        opt_level: str
+        run_to_completion: bool
+    }
+    Codegen {
+        input_path: str
+        output_path: str
+        ns: str
+    }
+}
+
+/// CLI argument parse error.
+@derive(Eq, Show)
+pub struct CliError {
+    pub message: str
+}
+
+priv fn take_flag_value(args: Vec<str>, idx: u64, flag: str) -> str fails { CliError } {
+    if idx + 1u64 >= args.len() {
+        fail CliError { message: "flag `${flag}` requires a value" }
+    }
+    args[idx + 1u64].clone()
+}
+
+priv fn parse_codegen_args(args: Vec<str>) -> CliCommand fails { CliError } {
+    let input_path = ""
+    let output_path = ""
+    let ns = "rpc"
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--input" || a == "-i" {
+            input_path = take_flag_value(args, i, a)?
+            i += 2u64
+        } else if a == "--output" || a == "-o" {
+            output_path = take_flag_value(args, i, a)?
+            i += 2u64
+        } else if a == "--namespace" || a == "-n" {
+            ns = take_flag_value(args, i, a)?
+            i += 2u64
+        } else {
+            fail CliError { message: "unknown codegen option `${a}`" }
+        }
+    }
+    if input_path.is_empty() || output_path.is_empty() {
+        fail CliError { message: "usage: worker-build codegen --input FILE.wit --output FILE.blood [--namespace NS]" }
+    }
+    .Codegen { input_path, output_path, ns }
+}
+
+/// Parses `std.os.args()` into a validated `CliCommand`.
+pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliError } {
+    if !args.is_empty() && args[0] == "codegen" {
+        return parse_codegen_args(args)?
+    }
+    let project_dir = "."
+    let entry_pkg = ""
+    let out_dir = "build"
+    let release = true
+    let opt_level = "s"
+    let run_to_completion = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--help" || a == "-h" { return .Help }
+        if a == "--version" || a == "-v" { return .Version }
+        if a == "--dev" || a == "--debug" {
+            release = false; opt_level = "0"; i += 1u64
+        } else if a == "--release" {
+            release = true; i += 1u64
+        } else if a == "--opt" {
+            opt_level = take_flag_value(args, i, a)?; i += 2u64
+        } else if a == "--out-dir" || a == "-d" {
+            out_dir = take_flag_value(args, i, a)?; i += 2u64
+        } else if a == "--entry" || a == "-e" {
+            entry_pkg = take_flag_value(args, i, a)?; i += 2u64
+        } else if a == "--run-to-completion" {
+            run_to_completion = true; i += 1u64
+        } else if a == "--no-opt" {
+            i += 1u64
+        } else if a.starts_with("-") {
+            fail CliError { message: "unknown flag `${a}` (run `worker-build --help`)" }
+        } else {
+            project_dir = a; i += 1u64
+        }
+    }
+    .Build { project_dir, entry_pkg, out_dir, release, opt_level, run_to_completion }
+}
+
+/// Extracts `name: "..."` from a Blood `package.blood` manifest.
+pub fn parse_package_name(manifest_text: str) -> Option<str> {
+    for line in manifest_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("name:") {
+            let rest = trimmed[5u64..trimmed.len()].trim()
+            let first_q = rest.find("\"") catch { NotFound => continue }
+            let end_q = rest.find_from("\"", first_q + 1u64) catch { NotFound => continue }
+            return .Some(rest[first_q + 1u64..end_q].clone())
+        }
+    }
+    .None
+}
+
+priv fn help_text() -> str {
+    "worker-build ${VERSION} (workers-blood)\n\nUSAGE:\n  worker-build [PATH] [--release | --dev] [--opt 0|1|2|3|s|z] [-d DIR] [--entry PKG]\n  worker-build codegen --input FILE.wit --output FILE.blood [--namespace NS]\n\nOPTIONS:\n  --release, --dev       Build profile (default: --release)\n  --opt LEVEL            LLVM optimization level (default: s)\n  -d, --out-dir DIR      Output directory relative to project (default: build)\n  -e, --entry PKG        Blood package name to build (default: read from package.blood)\n  --run-to-completion    Wrap fetch with ctx.waitUntil(response)\n  -v, --version          Print version\n  -h, --help             Print this help\n"
+}
+
+priv fn run_codegen(input_path: str, output_path: str, ns: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, worker_codegen.WitError } {
+    let wit_src = std.sys.Fs.read_text(input_path)?
+    let generated = worker_codegen.expand_wit_source(wit_src, ns)?
+    std.sys.write_text(output_path, generated)?
+    std.sys.Stdio.write_out("worker-codegen: wrote ${output_path}\n")?
+}
+
+priv fn run_build(
+    project_dir: str,
+    entry_pkg: str,
+    out_dir_rel: str,
+    release: bool,
+    opt_level: str,
+    run_to_completion: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, WasmError } {
+    let manifest_path = std.path.join(project_dir, "package.blood")
+    let pkg_name = if !entry_pkg.is_empty() {
+        entry_pkg
+    } else if std.sys.Fs.exists(manifest_path)? {
+        let text = std.sys.Fs.read_text(manifest_path)?
+        parse_package_name(text) ?? ""
+    } else {
+        ""
+    }
+    if pkg_name.is_empty() {
+        std.sys.Stdio.eprintln("worker-build: could not find package name in ${manifest_path}; pass --entry PKG")
+        return 1u8
+    }
+
+    let out_dir = if out_dir_rel.starts_with("/") { out_dir_rel.clone() } else { std.path.join(project_dir, out_dir_rel) }
+    std.sys.Fs.make_dir_all(std.path.join(out_dir, "worker"))?
+    let wasm_path = std.path.join(out_dir, "index_bg.wasm")
+    let wasm_out_arg = std.path.join(out_dir_rel, "index_bg.wasm")
+
+    let blood_bin = std.sys.Env.var("BLOOD_BIN") ?? "blood"
+    let cmd = std.sys.command(blood_bin)
+    std.sys.in_dir(mut cmd, project_dir)
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, pkg_name)
+    std.sys.arg(mut cmd, "--emit")
+    std.sys.arg(mut cmd, "cdylib")
+    std.sys.arg(mut cmd, "--target")
+    std.sys.arg(mut cmd, "wasm32-unknown-unknown")
+    if release {
+        std.sys.arg(mut cmd, "--release")
+        std.sys.arg(mut cmd, "--opt")
+        std.sys.arg(mut cmd, opt_level)
+    } else {
+        std.sys.arg(mut cmd, "--dev")
+    }
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, wasm_out_arg)
+
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        if !out.stdout.is_empty() { std.sys.Stdio.eprintln(out.stdout) }
+        if !out.stderr.is_empty() { std.sys.Stdio.eprintln(out.stderr) }
+        return 1u8
+    }
+
+    let raw_wasm = std.sys.Fs.read(wasm_path)?
+    let with_meta = merge_producers_section(
+        raw_wasm.view_of(),
+        [ProducersEntry { field: "sdk", name: "workers-blood", version: VERSION }],
+    )?
+    std.sys.Fs.write(wasm_path, with_meta)?
+
+    let exports = parse_wasm_exports(with_meta.view_of())?
+    let detected = detect_entrypoints(exports)
+    let rtc = run_to_completion || std.sys.Env.var("RUN_TO_COMPLETION").is_some()
+
+    std.sys.write_text(std.path.join(out_dir, "index_bg.js"), generate_index_bg_js("index_bg.wasm"))?
+    std.sys.write_text(std.path.join(out_dir, "index.js"), generate_index_js(detected, rtc))?
+    std.sys.write_text(std.path.join(out_dir, "worker/shim.mjs"), generate_worker_shim_mjs())?
+    std.sys.write_text(std.path.join(out_dir, "package.json"), generate_package_json(pkg_name))?
+    std.sys.write_text(std.path.join(out_dir, ".gitignore"), "*\n")?
+
+    std.sys.Stdio.write_out("worker-build: built `${pkg_name}` (${with_meta.len()} bytes) -> ${out_dir}/index.js\n")?
+    0u8
+}
+
+/// CLI entrypoint for `worker-build`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let parsed = parse_cli_args(args) catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("error: ${message}")
+                return 2u8
+            }
+        }
+        match parsed {
+            .Help => {
+                try { std.sys.Stdio.write_out(help_text())?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+            }
+            .Version => {
+                try { std.sys.Stdio.write_out("${VERSION}\n")?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+            }
+            .Codegen { input_path, output_path, ns } => {
+                try {
+                    run_codegen(input_path, output_path, ns)?
+                    0u8
+                } catch {
+                    std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error: ${path}"); 1u8 }
+                    std.Malformed => { std.sys.Stdio.eprintln("invalid UTF-8 input"); 1u8 }
+                    worker_codegen.WitError { line, col, message } => {
+                        std.sys.Stdio.eprintln("wit error at ${line}:${col}: ${message}")
+                        1u8
+                    }
+                }
+            }
+            .Build { project_dir, entry_pkg, out_dir, release, opt_level, run_to_completion } => {
+                try {
+                    run_build(project_dir, entry_pkg, out_dir, release, opt_level, run_to_completion)?
+                } catch {
+                    std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error: ${path}"); 1u8 }
+                    std.Malformed => { std.sys.Stdio.eprintln("invalid UTF-8 in manifest"); 1u8 }
+                    WasmError { message } => { std.sys.Stdio.eprintln("wasm error: ${message}"); 1u8 }
+                }
+            }
+        }
+    }
+}

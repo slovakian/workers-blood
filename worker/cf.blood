@@ -1,0 +1,113 @@
+/// Cloudflare `request.cf` and `response.cf` metadata types (`workers-rs/worker/src/cf.rs`).
+namespace worker
+
+/// HTTP/2 or HTTP/3 request priority metadata parsed from `request.cf.requestPriority`.
+@derive(Copy, Eq, Show)
+pub struct RequestPriority {
+    pub weight: u32 = 16u32
+    pub exclusive: bool = false
+    pub group: u32 = 0u32
+    pub group_weight: u32 = 0u32
+}
+
+/// Bot Management signals exposed on `request.cf.botManagement`.
+@derive(std.Json, Eq, Show)
+pub struct BotManagement {
+    pub score: u32 = 0u32
+    pub verified_bot: bool = false
+    pub corporate_proxy: bool = false
+    pub static_resource: bool = false
+    pub ja3_hash: str = ""
+    pub ja4: str = ""
+}
+
+/// Client TLS certificate authentication metadata (`request.cf.tlsClientAuth`).
+@derive(std.Json, Eq, Show)
+pub struct TlsClientAuth {
+    pub cert_issuer_dn_legacy: str = ""
+    pub cert_issuer_dn: str = ""
+    pub cert_issuer_dn_rfc2253: str = ""
+    pub cert_subject_dn_legacy: str = ""
+    pub cert_subject_dn: str = ""
+    pub cert_subject_dn_rfc2253: str = ""
+    pub cert_not_before: str = ""
+    pub cert_not_after: str = ""
+    pub cert_serial: str = ""
+    pub cert_fingerprint_sha1: str = ""
+    pub cert_fingerprint_sha256: str = ""
+    pub cert_verified: str = ""
+    pub cert_presented: str = ""
+}
+
+/// Incoming Cloudflare edge properties (`request.cf`).
+@derive(std.Json, Eq, Show)
+pub struct Cf {
+    pub colo: str = ""
+    pub asn: u32 = 0u32
+    pub as_organization: str = ""
+    pub country: str = ""
+    pub http_protocol: str = ""
+    pub tls_cipher: str = ""
+    pub tls_version: str = ""
+    pub city: str = ""
+    pub continent: str = ""
+    pub latitude: str = ""
+    pub longitude: str = ""
+    pub postal_code: str = ""
+    pub metro_code: str = ""
+    @std.Json(rename: "region")
+    pub r#region: str = ""
+    pub region_code: str = ""
+    pub timezone: str = ""
+    pub is_eu_country: str = ""
+    pub verified_bot_category: str = ""
+    pub request_priority: str = ""
+    pub has_bot_management: bool = false
+    pub bot_management: BotManagement = BotManagement {}
+    pub has_tls_client_auth: bool = false
+    pub tls_client_auth: TlsClientAuth = TlsClientAuth {}
+    pub host_metadata_json: str = ""
+}
+
+/// Decodes a `Cf` struct from JSON, returning `.None` if empty.
+pub fn Cf.from_json(raw: str) -> Option<Cf> {
+    if raw.is_empty() || raw == "null" { return .None }
+    try { .Some(std.json.decode<Cf>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Returns `(latitude, longitude)` if both coordinates are present and parse as `f32`.
+pub fn Cf.coordinates(cf: Cf) -> Option<(f32, f32)> {
+    if cf.latitude.is_empty() || cf.longitude.is_empty() { return .None }
+    try {
+        let lat = std.num.parse_f64(cf.latitude)?
+        let lon = std.num.parse_f64(cf.longitude)?
+        .Some((lat.to_f32(), lon.to_f32()))
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+/// Returns `true` when the incoming request originated inside an EU member state.
+pub fn Cf.is_eu(cf: Cf) -> bool {
+    cf.is_eu_country == "1"
+}
+
+/// Returns the IANA timezone name if reported by the edge.
+pub fn Cf.timezone_name(cf: Cf) -> Option<str> {
+    if cf.timezone.is_empty() { .None } else { .Some(cf.timezone.clone()) }
+}
+
+/// Decodes custom `hostMetadata` JSON attached by Cloudflare for SaaS.
+pub fn Cf.host_metadata<T: std.Json>(cf: Cf) -> Option<T> fails { Error } {
+    if cf.host_metadata_json.is_empty() || cf.host_metadata_json == "null" { return .None }
+    let v = std.json.decode<T>(cf.host_metadata_json) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to decode cf hostMetadata" }
+    }
+    .Some(v)
+}
+
+/// Custom `response.cf` properties attached to a Worker response.
+@derive(std.Json, Eq, Show)
+pub struct CfResponseProperties {
+    pub raw_json: str = "{}"
+}

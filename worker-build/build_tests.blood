@@ -1,0 +1,90 @@
+/// Unit tests for `worker_build`: LEB128, Wasm Export parsing, `producers` metadata merging,
+/// Cloudflare Workers JS shim generation, and CLI argument parsing.
+namespace worker_build
+
+priv fn empty_wasm() -> Vec<u8> {
+    [0u8, 'a', 's', 'm', 1u8, 0u8, 0u8, 0u8]
+}
+
+priv fn read_producers_entries(bytes: [u8]) -> Vec<ProducersEntry> fails { WasmError } {
+    let .Some(sec) = find_producers_section(bytes)? else { return [] }
+    parse_producers(bytes, sec.content_start, sec.content_end)?
+}
+
+test "merge_producers_section adds sdk, preserves existing entries, and avoids duplicates" {
+    let w1 = merge_producers_section(
+        empty_wasm().view_of(),
+        [ProducersEntry { field: "processed-by", name: "blood", version: "0.0.23" }],
+    )?
+    let w2 = merge_producers_section(
+        w1.view_of(),
+        [ProducersEntry { field: "sdk", name: "workers-blood", version: "0.1.0" }],
+    )?
+    let w3 = merge_producers_section(
+        w2.view_of(),
+        [ProducersEntry { field: "sdk", name: "workers-blood", version: "9.9.9" }],
+    )?
+    let entries = read_producers_entries(w3.view_of())?
+    assert entries.len() == 2u64
+    assert entries[0] == ProducersEntry { field: "processed-by", name: "blood", version: "0.0.23" }
+    assert entries[1] == ProducersEntry { field: "sdk", name: "workers-blood", version: "0.1.0" }
+}
+
+test "parse_wasm_exports decodes section 7 function and memory exports" {
+    let payload: Vec<u8> = []
+    append_u32_leb128(mut payload, 3u32)
+    append_wasm_name(mut payload, "memory")
+    payload.push(2u8)
+    append_u32_leb128(mut payload, 0u32)
+    append_wasm_name(mut payload, "wb_fetch")
+    payload.push(0u8)
+    append_u32_leb128(mut payload, 1u32)
+    append_wasm_name(mut payload, "wb_do_Counter_fetch")
+    payload.push(0u8)
+    append_u32_leb128(mut payload, 2u32)
+
+    let wasm = empty_wasm()
+    wasm.push(7u8)
+    append_u32_leb128(mut wasm, payload.len().to_u32())
+    for b in payload { wasm.push(b) }
+
+    let exports = parse_wasm_exports(wasm.view_of())?
+    assert exports.len() == 3u64
+    let ep = detect_entrypoints(exports)
+    assert ep.has_fetch
+    assert ep.durable_objects.len() == 1u64
+    assert ep.durable_objects[0].class_name == "Counter" && ep.durable_objects[0].has_fetch
+}
+
+test "generate_index_js matches workers-rs connect TCP/UDP dispatch and DurableObject exports" {
+    let ep_both = detect_entrypoints([
+        WasmExport { name: "wb_connect", kind: .Func, index: 0u32 }
+        WasmExport { name: "wb_connect_udp", kind: .Func, index: 1u32 }
+        WasmExport { name: "wb_fetch", kind: .Func, index: 2u32 }
+        WasmExport { name: "wb_do_Chatroom_fetch", kind: .Func, index: 3u32 }
+        WasmExport { name: "wb_do_Chatroom_alarm", kind: .Func, index: 4u32 }
+    ])
+    let js = generate_index_js(ep_both, false)
+    assert js.contains("import { WorkerEntrypoint, DurableObject } from \"cloudflare:workers\";")
+    assert js.contains("Entrypoint.prototype.fetch = function fetch(request)")
+    assert js.contains("socket.protocol === \"udp\"")
+    assert js.contains("export class Chatroom extends DurableObject")
+    assert js.contains("alarm()")
+
+    let ep_tcp = detect_entrypoints([WasmExport { name: "wb_connect", kind: .Func, index: 0u32 }])
+    let js_tcp = generate_index_js(ep_tcp, false)
+    assert js_tcp.contains("No UDP connect handler is defined")
+
+    let ep_udp = detect_entrypoints([WasmExport { name: "wb_connect_udp", kind: .Func, index: 0u32 }])
+    let js_udp = generate_index_js(ep_udp, false)
+    assert js_udp.contains("No TCP connect handler is defined")
+}
+
+test "parse_cli_args handles build, out-dir, dev, release, and codegen subcommand" {
+    let c1 = parse_cli_args([])?
+    assert c1 == .Build { project_dir: ".", entry_pkg: "", out_dir: "build", release: true, opt_level: "s", run_to_completion: false }
+    let c2 = parse_cli_args(["examples/router", "--dev", "--out-dir", "dist/worker"])?
+    assert c2 == .Build { project_dir: "examples/router", entry_pkg: "", out_dir: "dist/worker", release: false, opt_level: "0", run_to_completion: false }
+    let c3 = parse_cli_args(["codegen", "--input", "calc.wit", "--output", "calc.blood", "--namespace", "calc"])?
+    assert c3 == .Codegen { input_path: "calc.wit", output_path: "calc.blood", ns: "calc" }
+}

@@ -1,0 +1,7 @@
+package rpc:calculator;
+
+interface calculator {
+    add: func(a: u32, b: u32) -> u32;
+    multiply: func(a: s64, b: s64) -> s64;
+    greet-user: func(name: string) -> string;
+}

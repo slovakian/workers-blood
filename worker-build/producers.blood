@@ -1,0 +1,125 @@
+/// WebAssembly `producers` custom section parser, merger, and encoder
+/// ported directly from `workers-rs/worker-build/src/producers.rs`.
+namespace worker_build
+
+/// One `(field, name, version)` entry inside a Wasm `producers` custom section.
+@derive(Eq, Show)
+pub struct ProducersEntry {
+    pub field: str
+    pub name: str
+    pub version: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct ProducersSection {
+    start: u64
+    end: u64
+    content_start: u64
+    content_end: u64
+}
+
+priv fn find_producers_section(bytes: [u8]) -> Option<ProducersSection> fails { WasmError } {
+    let pos = 0u64
+    ensure_wasm_header(bytes, mut pos)?
+    while pos < bytes.len() {
+        let sec = read_section_header(bytes, mut pos)?
+        if sec.id == 0u8 {
+            let name = read_wasm_name(bytes, mut pos, sec.end)?
+            if name == "producers" {
+                return .Some(ProducersSection {
+                    start: sec.start
+                    end: sec.end
+                    content_start: pos
+                    content_end: sec.end
+                })
+            }
+        }
+        pos = sec.end
+    }
+    .None
+}
+
+/// Parses all `(field, name, version)` entries from an existing `producers` section payload.
+pub fn parse_producers(bytes: [u8], content_start: u64, content_end: u64) -> Vec<ProducersEntry> fails { WasmError } {
+    let entries: Vec<ProducersEntry> = []
+    let pos = content_start
+    let field_count = read_u32_leb128(bytes, mut pos)?.to_u64()
+    for _ in 0u64..field_count {
+        let field = read_wasm_name(bytes, mut pos, content_end)?
+        let value_count = read_u32_leb128(bytes, mut pos)?.to_u64()
+        for _ in 0u64..value_count {
+            let name = read_wasm_name(bytes, mut pos, content_end)?
+            let version = read_wasm_name(bytes, mut pos, content_end)?
+            entries.push(ProducersEntry { field: field.clone(), name, version })
+        }
+    }
+    if pos != content_end {
+        fail WasmError { message: "invalid producers section: trailing bytes" }
+    }
+    entries
+}
+
+priv fn has_entry(entries: Vec<ProducersEntry>, field: str, name: str) -> bool {
+    for e in entries {
+        if e.field == field && e.name == name { return true }
+    }
+    false
+}
+
+/// Encodes `entries` into a complete Wasm custom section (`id = 0`, name = `"producers"`).
+pub fn encode_producers_section(entries: Vec<ProducersEntry>) -> Vec<u8> {
+    let fields: Vec<str> = []
+    for e in entries {
+        if !fields.contains(e.field) { fields.push(e.field.clone()) }
+    }
+    let content: Vec<u8> = []
+    append_u32_leb128(mut content, fields.len().to_u32())
+    for field in fields {
+        append_wasm_name(mut content, field)
+        let matching: Vec<ProducersEntry> = []
+        for e in entries {
+            if e.field == field { matching.push(e.clone()) }
+        }
+        append_u32_leb128(mut content, matching.len().to_u32())
+        for e in matching {
+            append_wasm_name(mut content, e.name)
+            append_wasm_name(mut content, e.version)
+        }
+    }
+    let payload: Vec<u8> = []
+    append_wasm_name(mut payload, "producers")
+    for b in content { payload.push(b) }
+    let section: Vec<u8> = [0u8]
+    append_u32_leb128(mut section, payload.len().to_u32())
+    for b in payload { section.push(b) }
+    section
+}
+
+/// Merges `new_entries` into `bytes`'s Wasm `producers` custom section without overwriting
+/// existing `(field, name)` entries, matching `workers-rs/worker-build/src/producers.rs`.
+pub fn merge_producers_section(bytes: [u8], new_entries: Vec<ProducersEntry>) -> Vec<u8> fails { WasmError } {
+    let existing = find_producers_section(bytes)?
+    let entries: Vec<ProducersEntry> = match existing {
+        .Some(sec) => parse_producers(bytes, sec.content_start, sec.content_end)?
+        .None => []
+    }
+    for ne in new_entries {
+        if !has_entry(entries, ne.field, ne.name) {
+            entries.push(ne.clone())
+        }
+    }
+    let producers_section = encode_producers_section(entries)
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len() + producers_section.len() + 8u64)
+    match existing {
+        .Some(sec) => {
+            for i in 0u64..sec.start { out.push(bytes[i]) }
+            for b in producers_section { out.push(b) }
+            for i in sec.end..bytes.len() { out.push(bytes[i]) }
+        }
+        .None => {
+            for b in bytes { out.push(b) }
+            for b in producers_section { out.push(b) }
+        }
+    }
+    out
+}

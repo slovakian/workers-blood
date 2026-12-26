@@ -1,0 +1,241 @@
+/// Wire protocol operation codes, status codes, and shared wire envelopes between
+/// Blood Cloudflare Workers and the host runtime (`worker_wasm` or `Host.Memory`).
+namespace worker_sys
+
+// ── Boundary status codes ───────────────────────────────────────────────────
+
+/// Call completed synchronously and wrote its response bytes.
+pub const STATUS_OK: i32 = 0
+/// Call failed with a structured `WireError` available via `wb_host_result_len`.
+pub const STATUS_ERROR: i32 = -1
+/// Async host operation is pending; JS awaits the Promise and replays the handler.
+pub const STATUS_SUSPEND: i32 = -2
+/// Synchronous result exceeded the caller's scratch slice; read exact length and pull.
+pub const STATUS_BUFFER_TOO_SMALL: i32 = -3
+
+/// Response delivery kinds passed to `wb_respond`.
+pub const RESPOND_OK: u32 = 0u32
+pub const RESPOND_ERROR: u32 = 1u32
+
+/// CPU signal status values matching `workers-rs/worker/src/signal.rs`.
+pub const SIGNAL_UNREGISTERED: u32 = 0u32
+pub const SIGNAL_SENTINEL: u32 = 0xFFFFu32
+pub const SIGNAL_NEAR_CPU_LIMIT: u32 = 24u32
+
+// ── Console & Logging (100..109) ────────────────────────────────────────────
+
+pub const OP_CONSOLE_DEBUG: u32 = 100u32
+pub const OP_CONSOLE_LOG: u32 = 101u32
+pub const OP_CONSOLE_WARN: u32 = 102u32
+pub const OP_CONSOLE_ERROR: u32 = 103u32
+
+// ── Environment, Context, Time & Runtime (200..229) ─────────────────────────
+
+pub const OP_ENV_VAR: u32 = 200u32
+pub const OP_ENV_SECRET: u32 = 201u32
+pub const OP_ENV_OBJECT_VAR: u32 = 202u32
+pub const OP_ENV_HAS_BINDING: u32 = 203u32
+pub const OP_ENV_VERSION_METADATA: u32 = 204u32
+
+pub const OP_CTX_WAIT_UNTIL: u32 = 210u32
+pub const OP_CTX_PASS_THROUGH: u32 = 211u32
+pub const OP_CTX_PROPS: u32 = 212u32
+
+pub const OP_DATE_NOW: u32 = 220u32
+pub const OP_DELAY_SLEEP: u32 = 221u32
+
+// ── Fetch, Service Bindings & Dynamic Dispatch (300..309) ───────────────────
+
+pub const OP_FETCH: u32 = 300u32
+pub const OP_FETCHER_FETCH: u32 = 301u32
+pub const OP_FETCHER_RPC: u32 = 302u32
+pub const OP_DYNAMIC_DISPATCH_FETCH: u32 = 303u32
+
+// ── Workers KV (400..409) ───────────────────────────────────────────────────
+
+pub const OP_KV_GET: u32 = 400u32
+pub const OP_KV_GET_BULK: u32 = 401u32
+pub const OP_KV_PUT: u32 = 402u32
+pub const OP_KV_DELETE: u32 = 403u32
+pub const OP_KV_LIST: u32 = 404u32
+
+// ── R2 Object Storage (500..519) ────────────────────────────────────────────
+
+pub const OP_R2_HEAD: u32 = 500u32
+pub const OP_R2_GET: u32 = 501u32
+pub const OP_R2_PUT: u32 = 502u32
+pub const OP_R2_DELETE: u32 = 503u32
+pub const OP_R2_LIST: u32 = 504u32
+pub const OP_R2_CREATE_MULTIPART: u32 = 505u32
+pub const OP_R2_UPLOAD_PART: u32 = 506u32
+pub const OP_R2_COMPLETE_MULTIPART: u32 = 507u32
+pub const OP_R2_ABORT_MULTIPART: u32 = 508u32
+
+// ── D1 SQL Database (600..609) ──────────────────────────────────────────────
+
+pub const OP_D1_EXEC: u32 = 600u32
+pub const OP_D1_QUERY: u32 = 601u32
+pub const OP_D1_BATCH: u32 = 602u32
+pub const OP_D1_DUMP: u32 = 603u32
+pub const OP_D1_SESSION_BOOKMARK: u32 = 604u32
+
+// ── Durable Objects & DO SQLite (700..749) ──────────────────────────────────
+
+pub const OP_DO_ID_FROM_NAME: u32 = 700u32
+pub const OP_DO_ID_FROM_STRING: u32 = 701u32
+pub const OP_DO_UNIQUE_ID: u32 = 702u32
+pub const OP_DO_STUB_FETCH: u32 = 703u32
+
+pub const OP_DO_STORAGE_GET: u32 = 710u32
+pub const OP_DO_STORAGE_GET_MULTIPLE: u32 = 711u32
+pub const OP_DO_STORAGE_PUT: u32 = 712u32
+pub const OP_DO_STORAGE_PUT_MULTIPLE: u32 = 713u32
+pub const OP_DO_STORAGE_DELETE: u32 = 714u32
+pub const OP_DO_STORAGE_DELETE_MULTIPLE: u32 = 715u32
+pub const OP_DO_STORAGE_DELETE_ALL: u32 = 716u32
+pub const OP_DO_STORAGE_LIST: u32 = 717u32
+pub const OP_DO_STORAGE_GET_ALARM: u32 = 718u32
+pub const OP_DO_STORAGE_SET_ALARM: u32 = 719u32
+pub const OP_DO_STORAGE_DELETE_ALARM: u32 = 720u32
+pub const OP_DO_STORAGE_SYNC: u32 = 721u32
+
+pub const OP_DO_SQL_EXEC: u32 = 730u32
+pub const OP_DO_SQL_DATABASE_SIZE: u32 = 731u32
+
+pub const OP_DO_WS_ACCEPT: u32 = 740u32
+pub const OP_DO_WS_GET: u32 = 741u32
+pub const OP_DO_WS_GET_TAGS: u32 = 742u32
+pub const OP_DO_WS_SET_AUTO_RESPONSE: u32 = 743u32
+pub const OP_DO_WS_GET_AUTO_RESPONSE: u32 = 744u32
+
+// ── Queues (800..809) ───────────────────────────────────────────────────────
+
+pub const OP_QUEUE_SEND: u32 = 800u32
+pub const OP_QUEUE_SEND_BATCH: u32 = 801u32
+pub const OP_QUEUE_METRICS: u32 = 802u32
+pub const OP_QUEUE_ACK: u32 = 803u32
+pub const OP_QUEUE_RETRY: u32 = 804u32
+pub const OP_QUEUE_ACK_ALL: u32 = 805u32
+pub const OP_QUEUE_RETRY_ALL: u32 = 806u32
+
+// ── Cache API (900..909) ────────────────────────────────────────────────────
+
+pub const OP_CACHE_GET: u32 = 900u32
+pub const OP_CACHE_PUT: u32 = 901u32
+pub const OP_CACHE_DELETE: u32 = 902u32
+
+// ── WebSockets, Sockets & Containers (1000..1039) ───────────────────────────
+
+pub const OP_WS_PAIR: u32 = 1000u32
+pub const OP_WS_CONNECT: u32 = 1001u32
+pub const OP_WS_ACCEPT: u32 = 1002u32
+pub const OP_WS_SEND: u32 = 1003u32
+pub const OP_WS_CLOSE: u32 = 1004u32
+pub const OP_WS_SET_ATTACHMENT: u32 = 1005u32
+pub const OP_WS_GET_ATTACHMENT: u32 = 1006u32
+
+pub const OP_SOCKET_CONNECT: u32 = 1010u32
+pub const OP_SOCKET_READ: u32 = 1011u32
+pub const OP_SOCKET_WRITE: u32 = 1012u32
+pub const OP_SOCKET_CLOSE: u32 = 1013u32
+pub const OP_SOCKET_START_TLS: u32 = 1014u32
+
+pub const OP_UDP_RECV: u32 = 1020u32
+pub const OP_UDP_SEND: u32 = 1021u32
+
+pub const OP_CONTAINER_START: u32 = 1030u32
+pub const OP_CONTAINER_RUNNING: u32 = 1031u32
+pub const OP_CONTAINER_WAIT_EXIT: u32 = 1032u32
+pub const OP_CONTAINER_DESTROY: u32 = 1033u32
+pub const OP_CONTAINER_SIGNAL: u32 = 1034u32
+pub const OP_CONTAINER_TCP_FETCH: u32 = 1035u32
+
+// ── Platform Bindings & Observability (1100..1179) ──────────────────────────
+
+pub const OP_AI_RUN: u32 = 1100u32
+pub const OP_ANALYTICS_WRITE: u32 = 1110u32
+pub const OP_RATE_LIMIT: u32 = 1120u32
+pub const OP_SECRET_STORE_GET: u32 = 1130u32
+pub const OP_HYPERDRIVE_INFO: u32 = 1140u32
+
+pub const OP_EMAIL_SEND: u32 = 1150u32
+pub const OP_EMAIL_FORWARD: u32 = 1151u32
+pub const OP_EMAIL_REPLY: u32 = 1152u32
+pub const OP_EMAIL_REJECT: u32 = 1153u32
+
+pub const OP_SPAN_START: u32 = 1160u32
+pub const OP_SPAN_SET_ATTR: u32 = 1161u32
+pub const OP_SPAN_SET_STATUS: u32 = 1162u32
+pub const OP_SPAN_RECORD_EXCEPTION: u32 = 1163u32
+pub const OP_SPAN_UPDATE_NAME: u32 = 1164u32
+pub const OP_SPAN_END: u32 = 1165u32
+
+// ── Shared Wire DTOs ────────────────────────────────────────────────────────
+
+/// Structured error returned by the host across the WASM boundary.
+@derive(std.Json, Eq, Show)
+pub struct WireError {
+    pub code: str = ""
+    pub name: str = ""
+    pub message: str = ""
+}
+
+/// Simple key-value pair serialized across wire envelopes.
+@derive(std.Json, Eq, Show)
+pub struct WirePair {
+    pub key: str
+    pub value: str
+}
+
+/// Outcome of dispatching an inbound Worker event through a wire boundary.
+@derive(Eq, Show)
+pub enum DispatchOutcome {
+    /// Completed with a JSON response payload to deliver via `wb_respond(RESPOND_OK, payload)`.
+    Ok { payload: str }
+    /// Failed with a JSON error payload to deliver via `wb_respond(RESPOND_ERROR, payload)`.
+    Err { payload: str }
+    /// Suspended awaiting an async JS host Promise; JS will replay once resolved.
+    Suspended
+}
+
+/// Generic `{ "ok": true }` acknowledgment envelope.
+@derive(Copy, std.Json, Eq, Show)
+pub struct WireAck {
+    pub ok: bool
+}
+
+/// Generic single-string request envelope.
+@derive(std.Json, Eq, Show)
+pub struct WireName {
+    pub name: str
+}
+
+/// Generic optional-string response envelope.
+@derive(std.Json, Eq, Show)
+pub struct WireOptStr {
+    pub found: bool
+    pub value: str = ""
+}
+
+/// Generic boolean response envelope.
+@derive(Copy, std.Json, Eq, Show)
+pub struct WireBool {
+    pub value: bool
+}
+
+/// Generic u64 response envelope.
+@derive(Copy, std.Json, Eq, Show)
+pub struct WireU64 {
+    pub value: u64
+}
+
+/// Encodes raw bytes as standard Base64 for JSON wire transport.
+pub fn encode_b64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+/// Decodes standard Base64 text back to raw bytes.
+pub fn decode_b64(text: str) -> Vec<u8> fails { std.Malformed } {
+    let raw = std.bytes.of_str(text)
+    std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard)?
+}

@@ -1,0 +1,9 @@
+/// Cross-platform Blood CLI (`worker-build`) that compiles Blood Cloudflare Workers
+/// to `wasm32-unknown-unknown`, injects Wasm `producers` metadata, inspects binary exports,
+/// and generates Cloudflare Workers ESM shims (`build/index.js` + `build/index_bg.js`).
+Package {
+    name: "worker_build"
+    version: "0.1.0"
+    entry: "worker_build.main"
+    deps: [Dep { name: "worker_codegen" }]
+}

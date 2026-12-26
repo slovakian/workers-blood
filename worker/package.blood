@@ -1,0 +1,10 @@
+/// Ergonomic pure-Blood SDK for Cloudflare Workers.
+///
+/// Built over `worker_sys.Host` with zero FFI and `caps: []` so every Worker and
+/// binding test runs natively with `blood test` and compiles to `wasm32-unknown-unknown`.
+Package {
+    name: "worker"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "worker_sys" }]
+}

@@ -1,0 +1,78 @@
+/// URL parsing, path extraction, and query-string utilities for Cloudflare Workers.
+namespace worker
+
+/// One decoded query parameter pair from a URL query string.
+@derive(Eq, Show)
+pub struct QueryParam {
+    pub key: str
+    pub value: str
+}
+
+/// Parses a WHATWG URL using Blood's `std.url.parse`.
+pub fn parse_url(raw: str) -> std.url.Url fails { Error } {
+    std.url.parse(raw) catch {
+        std.Malformed => fail Error.InvalidUrl { message: "failed to parse URL: ${raw}" }
+    }
+}
+
+/// Extracts the path portion from a serialized URL without reparsing, matching
+/// `workers-rs/worker/src/request.rs::path_from_url`.
+pub fn path_from_url(url: str) -> str {
+    let scheme_pos = url.find("://") catch { NotFound => url.len() }
+    if scheme_pos == url.len() {
+        let end = find_query_or_hash(url, 0u64)
+        let part = url[0u64..end].clone()
+        if part.starts_with("/") { return part }
+        return "/${part}"
+    }
+    let host_start = scheme_pos + 3u64
+    let slash_rel = url[host_start..url.len()].find("/") catch { NotFound => url.len() }
+    if slash_rel == url.len() {
+        return "/"
+    }
+    let path_start = host_start + slash_rel
+    let path_end = find_query_or_hash(url, path_start)
+    url[path_start..path_end].clone()
+}
+
+priv fn find_query_or_hash(s: str, from: u64) -> u64 {
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if b == '?' || b == '#' { return i }
+    }
+    s.len()
+}
+
+/// Extracts the raw query string (without leading `?` or trailing `#fragment`) from `url`.
+pub fn query_from_url(url: str) -> str {
+    let q_pos = url.find("?") catch { NotFound => return "" }
+    let start = q_pos + 1u64
+    let end = url.find_from("#", start) catch { NotFound => url.len() }
+    url[start..end].clone()
+}
+
+/// Decodes all `application/x-www-form-urlencoded` query pairs from `query`.
+pub fn parse_query_pairs(query: str) -> Vec<QueryParam> fails { Error } {
+    let out: Vec<QueryParam> = []
+    if query.is_empty() { return out }
+    let at = 0u64
+    while at < query.len() {
+        let pair = std.url.next_param(query, mut at) catch {
+            NotFound => break
+            std.Malformed => fail Error.InvalidUrl { message: "malformed percent encoding in query" }
+        }
+        out.push(QueryParam { key: pair.key, value: pair.value })
+    }
+    out
+}
+
+/// Looks up the first query parameter matching `key` in `url`.
+pub fn url_query_param(url: str, key: str) -> Option<str> fails { Error } {
+    let q = query_from_url(url)
+    if q.is_empty() { return .None }
+    let v = std.url.query_param(q, key) catch {
+        NotFound => return .None
+        std.Malformed => fail Error.InvalidUrl { message: "malformed percent encoding in query" }
+    }
+    .Some(v)
+}

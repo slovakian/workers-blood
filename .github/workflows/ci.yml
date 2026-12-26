@@ -1,0 +1,98 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    name: check, lint, test, wasm e2e (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            host: linux-x86_64
+          - os: macos-15
+            host: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Blood 0.0.23
+        run: |
+          set -eu
+          ver="0.0.23"
+          archive="blood-${ver}-${{ matrix.host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp=$(mktemp -d)
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "${tmp}" && grep "  ${archive}$" SHA256SUMS.txt > archive.sha256 && (sha256sum -c archive.sha256 || shasum -a 256 -c archive.sha256))
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Install wasm32 linker (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+          echo "BLOOD_CC=$(which clang)" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=$(which wasm-ld)" >> "$GITHUB_ENV"
+
+      - name: Install wasm32 linker (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm lld
+          echo "BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=/opt/homebrew/opt/lld/bin/wasm-ld" >> "$GITHUB_ENV"
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Blood check, lint, and native tests
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood test
+
+      - name: Build worker-build CLI and compile all Wasm Workers
+        run: |
+          blood build worker_build.main --release -o build/worker-build
+          ./build/worker-build examples/hello-world
+          ./build/worker-build examples/router
+          ./build/worker-build examples/kv
+          ./build/worker-build examples/durable-counter
+          ./build/worker-build test/sandbox
+
+      - name: Verify WIT RPC codegen matches checked-in output
+        run: |
+          ./build/worker-build codegen \
+            --input examples/rpc/calculator.wit \
+            --output /tmp/calculator_rpc.blood \
+            --namespace example_rpc
+          diff -u examples/rpc/calculator_rpc.blood /tmp/calculator_rpc.blood
+
+      - name: Run compiled Wasm E2E suite
+        run: bun test test/e2e/worker.test.mjs
+
+      - name: Run bandage static analysis
+        if: runner.os == 'Linux'
+        run: |
+          git clone --depth 1 https://github.com/anveld-dev/bandage.git /tmp/bandage
+          (cd /tmp/bandage && blood build -o /tmp/bandage-bin)
+          /tmp/bandage-bin --fail-on warn
+          /tmp/bandage-bin complexity

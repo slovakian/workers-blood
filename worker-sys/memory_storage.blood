@@ -1,0 +1,645 @@
+/// In-memory KV, R2, D1, and Durable Object storage handlers for `Host.Memory`.
+namespace worker_sys
+
+/// Stored KV entry inside `MemoryState`.
+@derive(Eq, Show)
+pub struct MemoryKvEntry {
+    pub value_b64: str
+    pub expiration: u64 = 0u64
+    pub has_expiration: bool = false
+    pub metadata_json: str = ""
+    pub has_metadata: bool = false
+}
+
+/// Stored R2 object inside `MemoryState`.
+@derive(Eq, Show)
+pub struct MemoryR2Entry {
+    pub key: str
+    pub body_b64: str
+    pub size: u64
+    pub etag: str
+    pub uploaded_ms: u64
+    pub http_metadata: WireR2HttpMeta = WireR2HttpMeta {}
+    pub custom_metadata: Vec<WirePair> = []
+    pub md5: str = ""
+    pub sha256: str = ""
+}
+
+/// Active R2 multipart upload inside `MemoryState`.
+@derive(Eq, Show)
+pub struct MemoryMultipart {
+    pub key: str
+    pub upload_id: str
+    pub http_metadata: WireR2HttpMeta = WireR2HttpMeta {}
+    pub custom_metadata: Vec<WirePair> = []
+    pub parts: Map<u16, str> = Map.new()
+}
+
+/// Recorded D1 query or mock database inside `MemoryState`.
+@derive(Eq, Show)
+pub struct MemoryD1Db {
+    pub responses: Map<str, WireD1Result> = Map.new()
+    pub recorded_sql: Vec<str> = []
+    pub dump_b64: str = ""
+    pub bookmark: str = "bm-1"
+}
+
+/// Stored Durable Object state inside `MemoryState`.
+@derive(Eq, Show)
+pub struct MemoryDoState {
+    pub kv: Map<str, str> = Map.new()
+    pub has_alarm: bool = false
+    pub alarm_ms: i64 = 0
+    pub sql_responses: Map<str, WireDoSqlResp> = Map.new()
+    pub recorded_sql: Vec<str> = []
+    pub database_size: u64 = 4096u64
+    pub ws_tags: Map<str, Vec<str>> = Map.new()
+    pub auto_resp_req: str = ""
+    pub auto_resp_text: str = ""
+    pub has_auto_resp: bool = false
+}
+
+priv fn decode_req<T: std.Json>(payload: str) -> T fails { HostError } {
+    std.json.decode<T>(payload) catch {
+        std.json.Bad { .. } => fail HostError.new(.BadEncoding, "invalid wire request JSON")
+    }
+}
+
+priv fn lookup_kv_ns(state: MemoryState, binding: str) -> Map<str, MemoryKvEntry> fails { HostError } {
+    let .Some(ns) = state.kv.lookup(binding) else {
+        fail HostError.binding_missing(binding)
+    }
+    ns
+}
+
+priv fn handle_kv_get(state: MemoryState, payload: str) -> str fails { HostError } {
+    let req = decode_req<WireKvGetReq>(payload)?
+    let ns = lookup_kv_ns(state, req.binding)?
+    match ns.lookup(req.key) {
+        .Some(entry) => std.json.encode<WireKvGetResp>(WireKvGetResp {
+            found: true
+            value_b64: entry.value_b64
+            metadata_json: if req.with_metadata { entry.metadata_json } else { "" }
+            has_metadata: req.with_metadata && entry.has_metadata
+        })
+        .None => std.json.encode<WireKvGetResp>(WireKvGetResp { found: false })
+    }
+}
+
+priv fn handle_kv_get_bulk(state: MemoryState, payload: str) -> str fails { HostError } {
+    let req = decode_req<WireKvBulkReq>(payload)?
+    let ns = lookup_kv_ns(state, req.binding)?
+    let items: Vec<WireKvBulkItem> = []
+    for key in req.keys {
+        match ns.lookup(key) {
+            .Some(entry) => items.push(WireKvBulkItem {
+                key: key.clone()
+                found: true
+                value_b64: entry.value_b64
+                metadata_json: if req.with_metadata { entry.metadata_json } else { "" }
+                has_metadata: req.with_metadata && entry.has_metadata
+            })
+            .None => items.push(WireKvBulkItem { key: key.clone(), found: false })
+        }
+    }
+    std.json.encode<WireKvBulkResp>(WireKvBulkResp { items })
+}
+
+priv fn handle_kv_put(mut state: MemoryState, payload: str) -> str fails { HostError } {
+    let req = decode_req<WireKvPutReq>(payload)?
+    let ns = lookup_kv_ns(state, req.binding)?
+    let exp = if req.expiration > 0u64 {
+        req.expiration
+    } else if req.expiration_ttl > 0u64 {
+        (state.now_ms / 1000u64) + req.expiration_ttl
+    } else {
+        0u64
+    }
+    ns.insert(req.key, MemoryKvEntry {
+        value_b64: req.value_b64
+        expiration: exp
+        has_expiration: exp > 0u64
+        metadata_json: req.metadata_json
+        has_metadata: req.has_metadata
+    })
+    state.kv.insert(req.binding, move ns)
+    std.json.encode<WireAck>(WireAck { ok: true })
+}
+
+priv fn handle_kv_delete(mut state: MemoryState, payload: str) -> str fails { HostError } {
+    let req = decode_req<WireKvDeleteReq>(payload)?
+    let ns = lookup_kv_ns(state, req.binding)?
+    let _ = ns.remove(req.key)
+    state.kv.insert(req.binding, move ns)
+    std.json.encode<WireAck>(WireAck { ok: true })
+}
+
+priv fn handle_kv_list(state: MemoryState, payload: str) -> str fails { HostError } {
+    let req = decode_req<WireKvListReq>(payload)?
+    let ns = lookup_kv_ns(state, req.binding)?
+    let names: Vec<str> = []
+    for k in ns.keys_view() {
+        if req.prefix == "" || k.starts_with(req.prefix) {
+            names.push(k.clone())
+        }
+    }
+    names.sort()
+    let keys: Vec<WireKvKey> = []
+    let start_idx = if req.cursor == "" { 0u64 } else { std.num.parse_u64(req.cursor) ?? 0u64 }
+    let limit = if req.limit == 0u64 { 1000u64 } else { req.limit }
+    let idx = 0u64
+    let truncated = for name in names {
+        if idx < start_idx {
+            idx += 1u64
+            continue
+        }
+        if keys.len() >= limit {
+            break true
+        }
+        if ns.lookup(name) is .Some(entry) {
+            keys.push(WireKvKey {
+                name: name.clone()
+                expiration: entry.expiration
+                has_expiration: entry.has_expiration
+                metadata_json: entry.metadata_json
+                has_metadata: entry.has_metadata
+            })
+        }
+        idx += 1u64
+    } else {
+        false
+    }
+    let next_cursor = if truncated { "${start_idx + keys.len()}" } else { "" }
+    std.json.encode<WireKvListResp>(WireKvListResp {
+        keys
+        list_complete: !truncated
+        cursor: next_cursor
+    })
+}
+
+priv fn dispatch_kv(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op == OP_KV_GET { return handle_kv_get(state, payload)? }
+    if op == OP_KV_GET_BULK { return handle_kv_get_bulk(state, payload)? }
+    if op == OP_KV_PUT { return handle_kv_put(mut state, payload)? }
+    if op == OP_KV_DELETE { return handle_kv_delete(mut state, payload)? }
+    if op == OP_KV_LIST { return handle_kv_list(state, payload)? }
+    fail HostError.new(.Internal, "unknown KV op ${op}")
+}
+
+priv fn r2_entry_to_wire(move e: MemoryR2Entry, include_body: bool) -> WireR2Object {
+    WireR2Object {
+        found: true
+        key: e.key
+        version: "v1"
+        size: e.size
+        etag: e.etag.clone()
+        http_etag: "\"${e.etag}\""
+        uploaded_ms: e.uploaded_ms
+        http_metadata: e.http_metadata
+        custom_metadata: e.custom_metadata
+        body_b64: if include_body { e.body_b64 } else { "" }
+        has_body: include_body
+        md5: e.md5
+        sha256: e.sha256
+    }
+}
+
+priv fn slice_r2_range(move raw: Vec<u8>, req: WireR2GetReq) -> Vec<u8> {
+    let total = raw.len()
+    if req.range_kind == "offset_length" {
+        let start = std.num.min<u64>(req.range_offset, total)
+        let end = std.num.min<u64>(start + req.range_length, total)
+        return raw.slice(start, end)
+    }
+    if req.range_kind == "offset_end" {
+        let start = std.num.min<u64>(req.range_offset, total)
+        return raw.slice(start, total)
+    }
+    if req.range_kind == "prefix" {
+        let end = std.num.min<u64>(req.range_length, total)
+        return raw.slice(0u64, end)
+    }
+    if req.range_kind == "suffix" {
+        let take = std.num.min<u64>(req.range_suffix, total)
+        return raw.slice(total - take, total)
+    }
+    raw
+}
+
+priv fn handle_r2_head_or_get(state: MemoryState, payload: str, with_body: bool) -> str fails { HostError } {
+    let req = decode_req<WireR2GetReq>(payload)?
+    let .Some(bucket) = state.r2.lookup(req.binding) else {
+        fail HostError.binding_missing(req.binding)
+    }
+    let .Some(entry) = bucket.lookup(req.key) else {
+        return std.json.encode<WireR2Object>(WireR2Object { found: false })
+    }
+    if req.etag_matches != "" && req.etag_matches != entry.etag {
+        return std.json.encode<WireR2Object>(WireR2Object { found: false })
+    }
+    if req.etag_does_not_match != "" && req.etag_does_not_match == entry.etag {
+        return std.json.encode<WireR2Object>(WireR2Object { found: false })
+    }
+    let wire = r2_entry_to_wire(move entry.clone(), with_body)
+    if with_body && req.range_kind != "" {
+        let raw = decode_b64(entry.body_b64) catch { std.Malformed => [] }
+        let sliced = slice_r2_range(move raw, req)
+        wire.body_b64 = encode_b64(sliced.view_of())
+    }
+    std.json.encode<WireR2Object>(wire)
+}
+
+priv fn handle_r2_put(mut state: MemoryState, payload: str) -> str fails { HostError } {
+    let req = decode_req<WireR2PutReq>(payload)?
+    let .Some(bucket) = state.r2.lookup(req.binding) else {
+        fail HostError.binding_missing(req.binding)
+    }
+    let raw = decode_b64(req.body_b64) catch {
+        std.Malformed => fail HostError.new(.BadEncoding, "invalid base64 in R2 put")
+    }
+    let digest = std.crypto.sha256(raw.view_of())
+    let etag = std.enc.hex_32(digest)
+    let entry = MemoryR2Entry {
+        key: req.key.clone()
+        body_b64: req.body_b64
+        size: raw.len()
+        etag: etag.clone()
+        uploaded_ms: state.now_ms
+        http_metadata: req.http_metadata
+        custom_metadata: req.custom_metadata
+        md5: req.md5
+        sha256: if req.sha256 != "" { req.sha256 } else { etag }
+    }
+    bucket.insert(req.key, entry.clone())
+    state.r2.insert(req.binding, move bucket)
+    std.json.encode<WireR2Object>(r2_entry_to_wire(move entry, false))
+}
+
+priv fn handle_r2_delete(mut state: MemoryState, payload: str) -> str fails { HostError } {
+    let req = decode_req<WireR2DeleteReq>(payload)?
+    let .Some(bucket) = state.r2.lookup(req.binding) else {
+        fail HostError.binding_missing(req.binding)
+    }
+    for k in req.keys {
+        let _ = bucket.remove(k)
+    }
+    state.r2.insert(req.binding, move bucket)
+    std.json.encode<WireAck>(WireAck { ok: true })
+}
+
+priv fn r2_delimited_prefix(name: str, prefix: str, delimiter: str) -> Option<str> {
+    if delimiter == "" { return .None }
+    let after_prefix = name[prefix.len()..name.len()]
+    let delim_pos = after_prefix.find(delimiter) catch { NotFound => return .None }
+    .Some(name[0u64..prefix.len() + delim_pos + delimiter.len()].clone())
+}
+
+priv fn r2_list_object(
+    bucket: Map<str, MemoryR2Entry>,
+    name: str,
+    include_http: bool,
+    include_custom: bool,
+) -> Option<WireR2Object> {
+    let .Some(entry) = bucket.lookup(name) else { return .None }
+    let obj = r2_entry_to_wire(move entry, false)
+    if !include_http { obj.http_metadata = WireR2HttpMeta {} }
+    if !include_custom { obj.custom_metadata = [] }
+    .Some(obj)
+}
+
+priv fn handle_r2_list(state: MemoryState, payload: str) -> str fails { HostError } {
+    let req = decode_req<WireR2ListReq>(payload)?
+    let .Some(bucket) = state.r2.lookup(req.binding) else {
+        fail HostError.binding_missing(req.binding)
+    }
+    let names: Vec<str> = []
+    for k in bucket.keys_view() {
+        if req.prefix != "" && !k.starts_with(req.prefix) { continue }
+        if req.start_after != "" && k <= req.start_after { continue }
+        names.push(k.clone())
+    }
+    names.sort()
+    let objects: Vec<WireR2Object> = []
+    let prefixes: Vec<str> = []
+    let seen_prefix: Set<str> = Set.new()
+    let start_idx = if req.cursor == "" { 0u64 } else { std.num.parse_u64(req.cursor) ?? 0u64 }
+    let limit = if req.limit == 0u32 { 1000u64 } else { req.limit.to_u64() }
+    let idx = 0u64
+    let truncated = for name in names {
+        if idx < start_idx {
+            idx += 1u64
+            continue
+        }
+        if objects.len() >= limit {
+            break true
+        }
+        if r2_delimited_prefix(name, req.prefix, req.delimiter) is .Some(p) {
+            if seen_prefix.insert(p.clone()) { prefixes.push(p) }
+            idx += 1u64
+            continue
+        }
+        if r2_list_object(bucket, name, req.include_http_metadata, req.include_custom_metadata) is .Some(obj) {
+            objects.push(obj)
+        }
+        idx += 1u64
+    } else {
+        false
+    }
+    let next_cursor = if truncated { "${start_idx + objects.len()}" } else { "" }
+    std.json.encode<WireR2ListResp>(WireR2ListResp {
+        objects
+        truncated
+        cursor: next_cursor
+        delimited_prefixes: prefixes
+    })
+}
+
+priv fn handle_r2_multipart(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op == OP_R2_CREATE_MULTIPART {
+        let req = decode_req<WireR2MultipartCreateReq>(payload)?
+        if !state.r2.contains(req.binding) { fail HostError.binding_missing(req.binding) }
+        state.next_id += 1u64
+        let upload_id = "upload-${state.next_id}"
+        state.r2_multiparts.insert(upload_id.clone(), MemoryMultipart {
+            key: req.key.clone()
+            upload_id: upload_id.clone()
+            http_metadata: req.http_metadata
+            custom_metadata: req.custom_metadata
+        })
+        return std.json.encode<WireR2MultipartInfo>(WireR2MultipartInfo { key: req.key, upload_id })
+    }
+    if op == OP_R2_UPLOAD_PART {
+        let req = decode_req<WireR2UploadPartReq>(payload)?
+        let .Some(mp) = state.r2_multiparts.lookup(req.upload_id) else {
+            fail HostError.new(.NotFound, "multipart upload not found: ${req.upload_id}")
+        }
+        let raw = decode_b64(req.body_b64) catch {
+            std.Malformed => fail HostError.new(.BadEncoding, "invalid base64 in upload part")
+        }
+        let etag = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+        mp.parts.insert(req.part_number, req.body_b64)
+        state.r2_multiparts.insert(req.upload_id, move mp)
+        return std.json.encode<WireR2UploadedPart>(WireR2UploadedPart { part_number: req.part_number, etag })
+    }
+    if op == OP_R2_COMPLETE_MULTIPART {
+        let req = decode_req<WireR2CompleteMultipartReq>(payload)?
+        let .Some(mp) = state.r2_multiparts.remove(req.upload_id) else {
+            fail HostError.new(.NotFound, "multipart upload not found: ${req.upload_id}")
+        }
+        let combined: Vec<u8> = []
+        for part in req.parts {
+            if mp.parts.lookup(part.part_number) is .Some(b64) {
+                let chunk = decode_b64(b64) catch { std.Malformed => [] }
+                for b in chunk { combined.push(b) }
+            }
+        }
+        let put_req = WireR2PutReq {
+            binding: req.binding
+            key: req.key
+            body_b64: encode_b64(combined.view_of())
+            http_metadata: mp.http_metadata
+            custom_metadata: mp.custom_metadata
+        }
+        return handle_r2_put(mut state, std.json.encode<WireR2PutReq>(put_req))?
+    }
+    let req = decode_req<WireR2AbortMultipartReq>(payload)?
+    let _ = state.r2_multiparts.remove(req.upload_id)
+    std.json.encode<WireAck>(WireAck { ok: true })
+}
+
+priv fn dispatch_r2(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op == OP_R2_HEAD { return handle_r2_head_or_get(state, payload, false)? }
+    if op == OP_R2_GET { return handle_r2_head_or_get(state, payload, true)? }
+    if op == OP_R2_PUT { return handle_r2_put(mut state, payload)? }
+    if op == OP_R2_DELETE { return handle_r2_delete(mut state, payload)? }
+    if op == OP_R2_LIST { return handle_r2_list(state, payload)? }
+    handle_r2_multipart(mut state, op, payload)?
+}
+
+priv fn dispatch_d1(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op == OP_D1_EXEC {
+        let req = decode_req<WireD1ExecReq>(payload)?
+        let .Some(db) = state.d1.lookup(req.binding) else { fail HostError.binding_missing(req.binding) }
+        db.recorded_sql.push(req.sql)
+        state.d1.insert(req.binding, move db)
+        return std.json.encode<WireD1ExecResp>(WireD1ExecResp { count: 1u32, duration: 0.1 })
+    }
+    if op == OP_D1_QUERY {
+        let req = decode_req<WireD1QueryReq>(payload)?
+        let .Some(db) = state.d1.lookup(req.binding) else { fail HostError.binding_missing(req.binding) }
+        db.recorded_sql.push(req.sql.clone())
+        let resp = db.responses.lookup(req.sql) ?? WireD1Result { success: true, bookmark: db.bookmark.clone() }
+        state.d1.insert(req.binding, move db)
+        return std.json.encode<WireD1Result>(resp)
+    }
+    if op == OP_D1_BATCH {
+        let req = decode_req<WireD1BatchReq>(payload)?
+        let .Some(db) = state.d1.lookup(req.binding) else { fail HostError.binding_missing(req.binding) }
+        let results: Vec<WireD1Result> = []
+        for stmt in req.statements {
+            db.recorded_sql.push(stmt.sql.clone())
+            let r = db.responses.lookup(stmt.sql) ?? WireD1Result { success: true, bookmark: db.bookmark.clone() }
+            results.push(r)
+        }
+        let bm = db.bookmark.clone()
+        state.d1.insert(req.binding, move db)
+        return std.json.encode<WireD1BatchResp>(WireD1BatchResp { results, bookmark: bm })
+    }
+    if op == OP_D1_DUMP {
+        let req = decode_req<WireName>(payload)?
+        let .Some(db) = state.d1.lookup(req.name) else { fail HostError.binding_missing(req.name) }
+        return std.json.encode<WireD1DumpResp>(WireD1DumpResp { bytes_b64: db.dump_b64 })
+    }
+    let req = decode_req<WireName>(payload)?
+    let .Some(db) = state.d1.lookup(req.name) else { fail HostError.binding_missing(req.name) }
+    std.json.encode<WireOptStr>(WireOptStr { found: db.bookmark != "", value: db.bookmark })
+}
+
+priv fn get_or_init_do(mut state: MemoryState, object_id: str) -> MemoryDoState {
+    match state.durable_objects.lookup(object_id) {
+        .Some(d) => d
+        .None => MemoryDoState {}
+    }
+}
+
+priv fn do_storage_list(d: MemoryDoState, req: WireDoStorageReq) -> str {
+    let keys: Vec<str> = []
+    for k in d.kv.keys_view() {
+        if req.prefix != "" && !k.starts_with(req.prefix) { continue }
+        if req.start != "" && k < req.start { continue }
+        if req.start_after != "" && k <= req.start_after { continue }
+        if req.end != "" && k >= req.end { continue }
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let entries: Vec<WirePair> = []
+    let n = keys.len()
+    for i in 0u64..n {
+        let idx = if req.reverse { n - 1u64 - i } else { i }
+        let k = keys[idx].clone()
+        if req.limit > 0u64 && entries.len() >= req.limit { break }
+        if d.kv.lookup(k) is .Some(v) { entries.push(WirePair { key: k, value: v }) }
+    }
+    std.json.encode<WireDoStorageMapResp>(WireDoStorageMapResp { entries })
+}
+
+priv fn do_storage_get_multiple(d: MemoryDoState, keys: Vec<str>) -> str {
+    let entries: Vec<WirePair> = []
+    for k in keys {
+        if d.kv.lookup(k) is .Some(v) { entries.push(WirePair { key: k.clone(), value: v }) }
+    }
+    std.json.encode<WireDoStorageMapResp>(WireDoStorageMapResp { entries })
+}
+
+priv fn do_storage_mutate(mut state: MemoryState, move d: MemoryDoState, op: u32, move req: WireDoStorageReq) -> str {
+    if op == OP_DO_STORAGE_PUT {
+        d.kv.insert(req.key, req.value_json)
+        state.durable_objects.insert(req.object_id, move d)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_DO_STORAGE_PUT_MULTIPLE {
+        for pair in req.entries { d.kv.insert(pair.key.clone(), pair.value.clone()) }
+        state.durable_objects.insert(req.object_id, move d)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_DO_STORAGE_DELETE {
+        let existed = d.kv.remove(req.key).is_some()
+        state.durable_objects.insert(req.object_id, move d)
+        return std.json.encode<WireBool>(WireBool { value: existed })
+    }
+    if op == OP_DO_STORAGE_DELETE_MULTIPLE {
+        let count = 0u64
+        for k in req.keys {
+            if d.kv.remove(k).is_some() { count += 1u64 }
+        }
+        state.durable_objects.insert(req.object_id, move d)
+        return std.json.encode<WireU64>(WireU64 { value: count })
+    }
+    d.kv = Map.new()
+    state.durable_objects.insert(req.object_id, move d)
+    std.json.encode<WireAck>(WireAck { ok: true })
+}
+
+priv fn do_storage_alarm(mut state: MemoryState, move d: MemoryDoState, op: u32, move req: WireDoStorageReq) -> str {
+    if op == OP_DO_STORAGE_GET_ALARM {
+        return std.json.encode<WireDoAlarmResp>(WireDoAlarmResp {
+            has_alarm: d.has_alarm
+            scheduled_time_ms: d.alarm_ms
+        })
+    }
+    if op == OP_DO_STORAGE_SET_ALARM {
+        d.has_alarm = true
+        d.alarm_ms = req.scheduled_time_ms
+        state.durable_objects.insert(req.object_id, move d)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_DO_STORAGE_DELETE_ALARM {
+        d.has_alarm = false
+        d.alarm_ms = 0
+        state.durable_objects.insert(req.object_id, move d)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    std.json.encode<WireAck>(WireAck { ok: true })
+}
+
+priv fn dispatch_do_storage(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    let req = decode_req<WireDoStorageReq>(payload)?
+    let d = get_or_init_do(mut state, req.object_id)
+    if op == OP_DO_STORAGE_GET {
+        return match d.kv.lookup(req.key) {
+            .Some(v) => std.json.encode<WireDoStorageGetResp>(WireDoStorageGetResp { found: true, value_json: v })
+            .None => std.json.encode<WireDoStorageGetResp>(WireDoStorageGetResp { found: false })
+        }
+    }
+    if op == OP_DO_STORAGE_GET_MULTIPLE { return do_storage_get_multiple(d, req.keys) }
+    if op == OP_DO_STORAGE_LIST { return do_storage_list(d, req) }
+    if op >= OP_DO_STORAGE_PUT && op <= OP_DO_STORAGE_DELETE_ALL {
+        return do_storage_mutate(mut state, move d, op, move req)
+    }
+    do_storage_alarm(mut state, move d, op, move req)
+}
+
+priv fn dispatch_do_sql_ws(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op == OP_DO_SQL_EXEC {
+        let req = decode_req<WireDoSqlReq>(payload)?
+        let d = get_or_init_do(mut state, req.object_id)
+        d.recorded_sql.push(req.query.clone())
+        let resp = d.sql_responses.lookup(req.query) ?? WireDoSqlResp {}
+        state.durable_objects.insert(req.object_id, move d)
+        return std.json.encode<WireDoSqlResp>(resp)
+    }
+    if op == OP_DO_SQL_DATABASE_SIZE {
+        let req = decode_req<WireName>(payload)?
+        let d = get_or_init_do(mut state, req.name)
+        return std.json.encode<WireU64>(WireU64 { value: d.database_size })
+    }
+    let req = decode_req<WireDoWsReq>(payload)?
+    let d = get_or_init_do(mut state, req.object_id)
+    if op == OP_DO_WS_ACCEPT {
+        d.ws_tags.insert(req.ws_id, req.tags)
+        state.durable_objects.insert(req.object_id, move d)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_DO_WS_GET {
+        let ids: Vec<str> = []
+        for ws_id in d.ws_tags.keys_view() {
+            if req.tag == "" {
+                ids.push(ws_id.clone())
+            } else if d.ws_tags.lookup(ws_id) is .Some(tags) && tags.contains(req.tag) {
+                ids.push(ws_id.clone())
+            }
+        }
+        return std.json.encode<WireDoWsListResp>(WireDoWsListResp { ids })
+    }
+    if op == OP_DO_WS_GET_TAGS {
+        let tags = d.ws_tags.lookup(req.ws_id) ?? []
+        return std.json.encode<WireDoWsListResp>(WireDoWsListResp { ids: tags })
+    }
+    if op == OP_DO_WS_SET_AUTO_RESPONSE {
+        d.has_auto_resp = true
+        d.auto_resp_req = req.request_pattern
+        d.auto_resp_text = req.response_text
+        state.durable_objects.insert(req.object_id, move d)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    std.json.encode<WireDoAutoResp>(WireDoAutoResp {
+        found: d.has_auto_resp
+        request: d.auto_resp_req
+        response: d.auto_resp_text
+    })
+}
+
+priv fn dispatch_do(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op == OP_DO_ID_FROM_NAME {
+        let req = decode_req<WireDoIdReq>(payload)?
+        if !state.do_namespaces.contains(req.binding) { fail HostError.binding_missing(req.binding) }
+        let digest = std.crypto.sha256(std.bytes.of_str("${req.binding}:${req.value}").view_of())
+        let hex = std.enc.hex_32(digest)
+        return std.json.encode<WireDoIdResp>(WireDoIdResp { id: hex, name: req.value, has_name: true })
+    }
+    if op == OP_DO_ID_FROM_STRING {
+        let req = decode_req<WireDoIdReq>(payload)?
+        if !state.do_namespaces.contains(req.binding) { fail HostError.binding_missing(req.binding) }
+        return std.json.encode<WireDoIdResp>(WireDoIdResp { id: req.value, has_name: false })
+    }
+    if op == OP_DO_UNIQUE_ID {
+        let req = decode_req<WireDoIdReq>(payload)?
+        if !state.do_namespaces.contains(req.binding) { fail HostError.binding_missing(req.binding) }
+        state.next_id += 1u64
+        let digest = std.crypto.sha256(std.bytes.of_str("unique:${req.binding}:${req.jurisdiction}:${state.next_id}").view_of())
+        return std.json.encode<WireDoIdResp>(WireDoIdResp { id: std.enc.hex_32(digest), has_name: false })
+    }
+    if op == OP_DO_STUB_FETCH {
+        let req = decode_req<WireDoStubFetchReq>(payload)?
+        let key = "${req.binding}:${req.request.url}"
+        let resp = state.fetch_mocks.lookup(key)
+            ?? state.fetch_mocks.lookup(req.request.url)
+            ?? WireFetchResp { status: 200u16, body_b64: encode_b64(std.bytes.of_str("ok").view_of()), has_body: true }
+        state.recorded_fetches.push(req.request)
+        return std.json.encode<WireFetchResp>(resp)
+    }
+    if op >= 710u32 && op <= 721u32 {
+        return dispatch_do_storage(mut state, op, payload)?
+    }
+    dispatch_do_sql_ws(mut state, op, payload)?
+}

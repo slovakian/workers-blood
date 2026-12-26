@@ -1,0 +1,170 @@
+/// Unit and property tests for core `worker` HTTP, routing, CORS, URL, FormData, Crypto, and entrypoints.
+namespace worker
+
+@derive(std.Json, Eq, Show)
+priv struct Greeting {
+    message: str
+    id: u64
+}
+
+test "Headers supports case-insensitive set, append, get, get_all, and validation" {
+    let h = Headers.new()
+    assert h.is_empty()
+    h.append("Set-Cookie", "a=1")?
+    h.append("set-cookie", "b=2")?
+    assert h.has("SET-COOKIE")?
+    assert h.get("set-cookie")? == .Some("a=1, b=2")
+    let all = h.get_all("Set-Cookie")?
+    assert all.len() == 2u64 && all[0] == "a=1" && all[1] == "b=2"
+
+    h.set("Content-Type", "application/json")?
+    assert h.get("content-type")? == .Some("application/json")
+    h.delete("set-cookie")?
+    assert !h.has("set-cookie")?
+
+    let bad = (try h.set("Bad Name", "v")).is_err()
+    assert bad
+}
+
+test "Cors applies credentials, max-age, origins, methods, and headers" {
+    let cors = Cors.new()
+        .with_credentials(true)
+        .with_max_age(86400u32)
+        .with_origins(["https://example.com"])
+        .with_methods([.Get, .Post, .Options])
+        .with_allowed_headers(["Content-Type", "Authorization"])
+        .with_exposed_headers(["X-Request-Id"])
+    let res = Response.ok("hi")?.with_cors(cors)?
+    let h = res.headers()
+    assert h.get("access-control-allow-credentials")? == .Some("true")
+    assert h.get("access-control-max-age")? == .Some("86400")
+    assert h.get("access-control-allow-origin")? == .Some("https://example.com")
+    assert h.get("access-control-allow-methods")? == .Some("GET,POST,OPTIONS")
+    assert h.get("access-control-allow-headers")? == .Some("Content-Type,Authorization")
+    assert h.get("access-control-expose-headers")? == .Some("X-Request-Id")
+}
+
+test "path_from_url and query_param match workers-rs URL extraction" {
+    assert path_from_url("https://example.com/users/42?role=admin#top") == "/users/42"
+    assert path_from_url("https://example.com") == "/"
+    assert path_from_url("/relative/path?x=1") == "/relative/path"
+    assert url_query_param("https://example.com/search?q=blood+lang&page=2", "q")? == .Some("blood lang")
+    assert url_query_param("https://example.com/search?q=blood&page=2", "missing")? == .None
+}
+
+test "Request and Response validate status codes, body consumption, and JSON" {
+    let init = RequestInit.new()
+        .with_method(.Post)
+        .with_text_body("{\"message\":\"hello\",\"id\":7}")
+    let req = Request.new_with_init("https://example.com/api/greet", move init)?
+    let g = req.json<Greeting>()?
+    assert g.message == "hello" && g.id == 7u64
+    assert req.body_used()
+    let second_read_failed = (try req.text()).is_err()
+    assert second_read_failed
+
+    let res = Response.from_json<Greeting>(Greeting { message: "ok", id: 9u64 })?
+    assert res.status_code() == 200u16
+    assert res.headers().get("content-type")? == .Some("application/json")
+    assert res.json<Greeting>()?.id == 9u64
+
+    let bad_err_status = (try Response.error("bad", 200u16)).is_err()
+    assert bad_err_status
+
+    let bad_redir = (try Response.redirect_with_status("https://example.com", 404u16)).is_err()
+    assert bad_redir
+    let redir = Response.redirect("https://example.com/new")?
+    assert redir.status_code() == 302u16 && redir.headers().get("location")? == .Some("https://example.com/new")
+}
+
+test "FormData parses multipart fields and files" {
+    let boundary = "----BloodBoundary"
+    let payload = "------BloodBoundary\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n------BloodBoundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nblood workers\r\n------BloodBoundary--\r\n"
+    let h = Headers.new()
+    h.set("content-type", "multipart/form-data; boundary=${boundary}")?
+    let req = Request.new_with_init(
+        "https://example.com/upload",
+        RequestInit.new().with_method(.Post).with_headers(move h).with_text_body(payload),
+    )?
+    let form = req.form_data()?
+    assert form.get_field("title") == .Some("hello")
+    match form.get("file") {
+        .Some(.File { file }) => {
+            assert file.name() == "note.txt"
+            assert file.content_type() == "text/plain"
+            assert file.text()? == "blood workers"
+        }
+        _ => assert false
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TestRoute {
+    Empty
+    Item
+    Files
+    Query
+}
+
+priv fn handle_test_route(route: TestRoute, _req: Request, ctx: RouteContext<()>) -> Response fails { Error } {
+    match route {
+        .Empty => Response.empty()
+        .Item => Response.ok("item:${ctx.param("id") ?? "none"}")?
+        .Files => Response.ok("file:${ctx.param("path") ?? ""}")?
+        .Query => Response.ok("query")?
+    }
+}
+
+test "Router matches params, wildcards, QUERY method, 405 Allow, and 404" {
+    let r1 = Router.new<TestRoute>()
+        .head("/items/:id", .Empty)?
+        .get("/items/:id", .Item)?
+        .options("/items/:id", .Empty)?
+        .post("/other", .Empty)?
+        .get("/files/*path", .Files)?
+        .query("/search", .Query)?
+
+    let req_405 = Request.new("https://example.com/items/42", .Delete)?
+    let res_405 = r1.run(move req_405, Env.new()) { route, move req, move ctx => handle_test_route(route, req, ctx)? }?
+    assert res_405.status_code() == 405u16
+    assert res_405.headers().get("allow")? == .Some("HEAD, GET, OPTIONS")
+
+    let r2 = Router.new<TestRoute>().get("/items/:id", .Item)?.get("/files/*path", .Files)?.query("/search", .Query)?
+    let res_ok = r2.run(Request.new("https://example.com/items/99", .Get)?, Env.new()) { route, move req, move ctx => handle_test_route(route, req, ctx)? }?
+    assert res_ok.status_code() == 200u16 && res_ok.text()? == "item:99"
+
+    let r3 = Router.new<TestRoute>().get("/files/*path", .Files)?
+    let res_wild = r3.run(Request.new("https://example.com/files/a/b/c.txt", .Get)?, Env.new()) { route, move req, move ctx => handle_test_route(route, req, ctx)? }?
+    assert res_wild.text()? == "file:/a/b/c.txt"
+    let r3_empty = Router.new<TestRoute>().get("/files/*path", .Files)?
+    let res_wild_empty = r3_empty.run(Request.new("https://example.com/files/", .Get)?, Env.new()) { route, move req, move ctx => handle_test_route(route, req, ctx)? }?
+    assert res_wild_empty.status_code() == 404u16
+
+    let r4 = Router.new<TestRoute>().query("/search", .Query)?
+    let res_q = r4.run(Request.new("https://example.com/search", .Query)?, Env.new()) { route, move req, move ctx => handle_test_route(route, req, ctx)? }?
+    assert res_q.text()? == "query"
+
+    let r5 = Router.new<TestRoute>().get("/only", .Empty)?
+    let res_404 = r5.run(Request.new("https://example.com/missing", .Get)?, Env.new()) { route, move req, move ctx => handle_test_route(route, req, ctx)? }?
+    assert res_404.status_code() == 404u16
+}
+
+test "DigestStream computes RFC SHA-256 and FixedLengthStream enforces exact byte length" {
+    let ds = DigestStream.new(.Sha256)
+    ds.write_str("abc")
+    assert ds.digest_hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let fl = FixedLengthStream.new(5u64)
+    fl.write(std.bytes.of_str("he").view_of())?
+    fl.write(std.bytes.of_str("llo").view_of())?
+    let bytes = fl.finish()?
+    assert std.text.from_utf8(bytes)? == "hello"
+}
+
+test "status validation property check" (seed: u64, mut random: std.Tape) {
+    let code = random.pick(700u64).to_u16()
+    let ok_err = (try Response.error("x", code)).is_ok()
+    assert ok_err == (code >= 400u16 && code <= 599u16)
+    let ok_redir = (try Response.redirect_with_status("https://x.test", code)).is_ok()
+    assert ok_redir == (code >= 300u16 && code <= 399u16)
+}

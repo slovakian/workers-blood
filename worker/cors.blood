@@ -1,0 +1,80 @@
+/// CORS header builder ported directly from `workers-rs/worker/src/cors.rs`.
+namespace worker
+
+/// Holds Cross-Origin Resource Sharing configuration applied to `Headers` or `Response`.
+@derive(Eq, Show)
+pub struct Cors {
+    priv credentials: bool = false
+    priv max_age: Option<u32> = .None
+    priv origins: Vec<str> = []
+    priv methods: Vec<Method> = []
+    priv allowed_headers: Vec<str> = []
+    priv exposed_headers: Vec<str> = []
+}
+
+/// Creates a default `Cors` configuration that sets no headers until configured.
+pub fn Cors.new() -> Cors {
+    Cors {}
+}
+
+/// Configures whether CORS allows sharing credentials (`Access-Control-Allow-Credentials`).
+pub fn Cors.with_credentials(move c: Cors, credentials: bool) -> Cors {
+    c.credentials = credentials
+    c
+}
+
+/// Configures how long preflight responses may be cached (`Access-Control-Max-Age`).
+pub fn Cors.with_max_age(move c: Cors, max_age: u32) -> Cors {
+    c.max_age = .Some(max_age)
+    c
+}
+
+/// Configures allowed origins (`Access-Control-Allow-Origin`).
+pub fn Cors.with_origins(move c: Cors, move origins: Vec<str>) -> Cors {
+    c.origins = move origins
+    c
+}
+
+/// Configures allowed HTTP methods (`Access-Control-Allow-Methods`).
+pub fn Cors.with_methods(move c: Cors, move methods: Vec<Method>) -> Cors {
+    c.methods = move methods
+    c
+}
+
+/// Configures allowed request headers (`Access-Control-Allow-Headers`).
+pub fn Cors.with_allowed_headers(move c: Cors, move headers: Vec<str>) -> Cors {
+    c.allowed_headers = move headers
+    c
+}
+
+/// Configures response headers exposed to browsers (`Access-Control-Expose-Headers`).
+pub fn Cors.with_exposed_headers(move c: Cors, move headers: Vec<str>) -> Cors {
+    c.exposed_headers = move headers
+    c
+}
+
+/// Applies all configured CORS headers onto `headers`.
+pub fn Cors.apply_headers(c: Cors, mut headers: Headers) fails { Error } {
+    if c.credentials {
+        headers.set("Access-Control-Allow-Credentials", "true")?
+    }
+    if c.max_age is .Some(age) {
+        headers.set("Access-Control-Max-Age", "${age}")?
+    }
+    if !c.origins.is_empty() {
+        headers.set("Access-Control-Allow-Origin", std.text.join(c.origins, ","))?
+    }
+    if !c.methods.is_empty() {
+        let names: Vec<str> = []
+        for m in c.methods {
+            names.push(m.as_str())
+        }
+        headers.set("Access-Control-Allow-Methods", std.text.join(names, ","))?
+    }
+    if !c.allowed_headers.is_empty() {
+        headers.set("Access-Control-Allow-Headers", std.text.join(c.allowed_headers, ","))?
+    }
+    if !c.exposed_headers.is_empty() {
+        headers.set("Access-Control-Expose-Headers", std.text.join(c.exposed_headers, ","))?
+    }
+}

@@ -1,0 +1,345 @@
+/// Path-based HTTP router matching `workers-rs/worker/src/router.rs` semantics:
+/// static segments, `:param` placeholders, `*wildcard` catch-alls, `or_else_any_method`,
+/// `405 Method Not Allowed` with canonical `Allow` header, and `404 Not Found`.
+namespace worker
+
+/// Parsed route parameters extracted from `:param` and `*wildcard` placeholders.
+@derive(Eq, Show)
+pub struct RouteParams {
+    priv values: Map<str, str> = Map.new()
+}
+
+/// Looks up a captured route parameter by name.
+pub fn RouteParams.get(p: RouteParams, key: str) -> Option<str> {
+    p.values.lookup(key)
+}
+
+/// Container passed to route handlers holding shared `data`, `env`, and parsed URL parameters.
+pub struct RouteContext<D> {
+    pub data: D
+    pub env: Env
+    priv params: RouteParams
+}
+
+/// Returns a captured route parameter by name (e.g. `id` from `"/users/:id"`).
+pub fn RouteContext.param<D>(ctx: RouteContext<D>, key: str) -> Option<str> {
+    ctx.params.get(key)
+}
+
+/// Reads a secret from the Worker `Env`.
+pub fn RouteContext.secret<D>(ctx: RouteContext<D>, binding: str) -> Secret needs { worker_sys.Host } fails { Error } {
+    ctx.env.secret(binding)?
+}
+
+/// Reads an environment variable from the Worker `Env`.
+pub fn RouteContext.var<D>(ctx: RouteContext<D>, binding: str) -> Var needs { worker_sys.Host } fails { Error } {
+    ctx.env.var(binding)?
+}
+
+/// Gets a KV namespace binding from the Worker `Env`.
+pub fn RouteContext.kv<D>(ctx: RouteContext<D>, binding: str) -> KvStore needs { worker_sys.Host } fails { Error } {
+    ctx.env.kv(binding)?
+}
+
+/// Gets a Durable Object namespace binding from the Worker `Env`.
+pub fn RouteContext.durable_object<D>(ctx: RouteContext<D>, binding: str) -> ObjectNamespace needs { worker_sys.Host } fails { Error } {
+    ctx.env.durable_object(binding)?
+}
+
+/// Gets a Service Binding (`Fetcher`) from the Worker `Env`.
+pub fn RouteContext.service<D>(ctx: RouteContext<D>, binding: str) -> Fetcher needs { worker_sys.Host } fails { Error } {
+    ctx.env.service(binding)?
+}
+
+/// Gets an R2 Bucket binding from the Worker `Env`.
+pub fn RouteContext.bucket<D>(ctx: RouteContext<D>, binding: str) -> Bucket needs { worker_sys.Host } fails { Error } {
+    ctx.env.bucket(binding)?
+}
+
+/// Gets a D1 database binding from the Worker `Env`.
+pub fn RouteContext.d1<D>(ctx: RouteContext<D>, binding: str) -> D1Database needs { worker_sys.Host } fails { Error } {
+    ctx.env.d1(binding)?
+}
+
+/// Gets a Rate Limiter binding from the Worker `Env`.
+pub fn RouteContext.rate_limiter<D>(ctx: RouteContext<D>, binding: str) -> RateLimiter needs { worker_sys.Host } fails { Error } {
+    ctx.env.rate_limiter(binding)?
+}
+
+/// Outcome of matching a request method and path against a `Router<R, D>`.
+@derive(Eq, Show)
+pub enum RouteMatch<R> {
+    /// Matched a route tagged with `route` and captured `params`.
+    Matched { route: R, params: RouteParams }
+    /// Path exists for other methods; `allow` holds the canonical comma-separated `Allow` header value.
+    MethodNotAllowed { allow: str }
+    /// No route matched the request path.
+    NotFound
+}
+
+@derive(Eq, Show)
+priv enum RouteSeg {
+    Static { text: str }
+    Param { name: str }
+    Wildcard { name: str }
+}
+
+priv struct CompiledRoute<R> {
+    pattern: str
+    segments: Vec<RouteSeg>
+    tag: R
+}
+
+/// Path-based HTTP router mapping `(Method, pattern)` to route tag `R` with shared context data `D`.
+pub struct Router<R: std.Copy, D> {
+    priv data: D
+    priv routes: Map<Method, Vec<CompiledRoute<R>>> = Map.new()
+    priv fallback_routes: Vec<CompiledRoute<R>> = []
+}
+
+/// Constructs an empty `Router` with unit `()` shared data.
+pub fn Router.new<R: std.Copy>() -> Router<R, ()> {
+    Router.with_data<R, ()>(())
+}
+
+/// Constructs an empty `Router` carrying arbitrary shared data `D`.
+pub fn Router.with_data<R: std.Copy, D>(move data: D) -> Router<R, D> {
+    Router<R, D> { data, routes: Map.new(), fallback_routes: [] }
+}
+
+priv fn compile_pattern(pattern: str) -> Vec<RouteSeg> fails { Error } {
+    if !pattern.starts_with("/") {
+        fail Error.RouteInsertError { message: "route pattern must start with `/`: ${pattern}" }
+    }
+    if pattern == "/" { return [] }
+    let trimmed = pattern[1u64..pattern.len()].clone()
+    let raw_parts = trimmed.split("/")
+    let segs: Vec<RouteSeg> = []
+    let count = raw_parts.len()
+    for i in 0u64..count {
+        let part = raw_parts[i].clone()
+        if part.starts_with("*") {
+            if i + 1u64 != count {
+                fail Error.RouteInsertError { message: "catch-all wildcard must be final segment: ${pattern}" }
+            }
+            let name = part[1u64..part.len()].clone()
+            if name.is_empty() {
+                fail Error.RouteInsertError { message: "wildcard parameter requires a name: ${pattern}" }
+            }
+            segs.push(.Wildcard { name })
+        } else if part.starts_with(":") {
+            let name = part[1u64..part.len()].clone()
+            if name.is_empty() {
+                fail Error.RouteInsertError { message: "route parameter requires a name: ${pattern}" }
+            }
+            segs.push(.Param { name })
+        } else {
+            segs.push(.Static { text: part })
+        }
+    }
+    segs
+}
+
+priv fn split_request_path(path: str) -> Vec<str> {
+    if path == "/" || path.is_empty() { return [] }
+    let body = if path.starts_with("/") { path[1u64..path.len()].clone() } else { path.clone() }
+    body.split("/")
+}
+
+priv fn match_route_segments(segs: Vec<RouteSeg>, parts: Vec<str>) -> Option<(RouteParams, u64)> {
+    let params: Map<str, str> = Map.new()
+    let score = 0u64
+    let si = 0u64
+    let pi = 0u64
+    while si < segs.len() {
+        match segs[si] {
+            .Wildcard { name } => {
+                if pi >= parts.len() || (pi + 1u64 == parts.len() && parts[pi].is_empty()) {
+                    return .None
+                }
+                let rest: Vec<str> = []
+                while pi < parts.len() {
+                    rest.push(parts[pi].clone())
+                    pi += 1u64
+                }
+                let joined = std.text.join(rest, "/")
+                params.insert(name.clone(), "/${joined}")
+                return .Some((RouteParams { values: params }, score + 1u64))
+            }
+            .Param { name } => {
+                if pi >= parts.len() || parts[pi].is_empty() { return .None }
+                params.insert(name.clone(), parts[pi].clone())
+                score += 10u64
+                si += 1u64
+                pi += 1u64
+            }
+            .Static { text } => {
+                if pi >= parts.len() || parts[pi] != text { return .None }
+                score += 100u64
+                si += 1u64
+                pi += 1u64
+            }
+        }
+    }
+    if pi != parts.len() { return .None }
+    .Some((RouteParams { values: params }, score))
+}
+
+priv fn find_best_route<R>(list: Vec<CompiledRoute<R>>, parts: Vec<str>) -> Option<(u64, RouteParams)> {
+    let best_idx: Option<u64> = .None
+    let best_score = 0u64
+    let best_params = RouteParams {}
+    for i in 0u64..list.len() {
+        if match_route_segments(list[i].segments, parts) is .Some(pair) {
+            let (params, score) = pair
+            if best_idx.is_none() || score > best_score {
+                best_idx = .Some(i)
+                best_score = score
+                best_params = move params
+            }
+        }
+    }
+    match best_idx {
+        .Some(idx) => .Some((idx, best_params))
+        .None => .None
+    }
+}
+
+priv fn insert_method_route<R: std.Copy, D>(
+    move router: Router<R, D>,
+    method: Method,
+    pattern: str,
+    tag: R,
+) -> Router<R, D> fails { Error } {
+    let segs = compile_pattern(pattern)?
+    let next: Vec<CompiledRoute<R>> = []
+    if router.routes.lookup(method) is .Some(existing_list) {
+        for existing in existing_list {
+            if existing.pattern == pattern {
+                fail Error.RouteInsertError { message: "duplicate route `${pattern}` for ${method.as_str()}" }
+            }
+            next.push(existing.clone())
+        }
+    }
+    next.push(CompiledRoute<R> { pattern: pattern.clone(), segments: segs, tag })
+    router.routes.insert(method, move next)
+    router
+}
+
+/// Registers a `HEAD` route.
+pub fn Router.head<R: std.Copy, D>(move r: Router<R, D>, pattern: str, tag: R) -> Router<R, D> fails { Error } {
+    insert_method_route<R, D>(move r, .Head, pattern, tag)?
+}
+
+/// Registers a `GET` route.
+pub fn Router.get<R: std.Copy, D>(move r: Router<R, D>, pattern: str, tag: R) -> Router<R, D> fails { Error } {
+    insert_method_route<R, D>(move r, .Get, pattern, tag)?
+}
+
+/// Registers a `POST` route.
+pub fn Router.post<R: std.Copy, D>(move r: Router<R, D>, pattern: str, tag: R) -> Router<R, D> fails { Error } {
+    insert_method_route<R, D>(move r, .Post, pattern, tag)?
+}
+
+/// Registers a `PUT` route.
+pub fn Router.put<R: std.Copy, D>(move r: Router<R, D>, pattern: str, tag: R) -> Router<R, D> fails { Error } {
+    insert_method_route<R, D>(move r, .Put, pattern, tag)?
+}
+
+/// Registers a `PATCH` route.
+pub fn Router.patch<R: std.Copy, D>(move r: Router<R, D>, pattern: str, tag: R) -> Router<R, D> fails { Error } {
+    insert_method_route<R, D>(move r, .Patch, pattern, tag)?
+}
+
+/// Registers a `DELETE` route.
+pub fn Router.delete<R: std.Copy, D>(move r: Router<R, D>, pattern: str, tag: R) -> Router<R, D> fails { Error } {
+    insert_method_route<R, D>(move r, .Delete, pattern, tag)?
+}
+
+/// Registers an `OPTIONS` route.
+pub fn Router.options<R: std.Copy, D>(move r: Router<R, D>, pattern: str, tag: R) -> Router<R, D> fails { Error } {
+    insert_method_route<R, D>(move r, .Options, pattern, tag)?
+}
+
+/// Registers a `REPORT` route.
+pub fn Router.report<R: std.Copy, D>(move r: Router<R, D>, pattern: str, tag: R) -> Router<R, D> fails { Error } {
+    insert_method_route<R, D>(move r, .Report, pattern, tag)?
+}
+
+/// Registers a `QUERY` route (RFC 10008).
+pub fn Router.query<R: std.Copy, D>(move r: Router<R, D>, pattern: str, tag: R) -> Router<R, D> fails { Error } {
+    insert_method_route<R, D>(move r, .Query, pattern, tag)?
+}
+
+/// Registers a route matching every HTTP method in `Method.all()`.
+pub fn Router.on<R: std.Copy, D>(move r: Router<R, D>, pattern: str, tag: R) -> Router<R, D> fails { Error } {
+    let cur = move r
+    for m in Method.all() {
+        cur = insert_method_route<R, D>(move cur, m, pattern, tag)?
+    }
+    cur
+}
+
+/// Registers a fallback route matching any method when no explicit method route applies.
+pub fn Router.or_else_any_method<R: std.Copy, D>(move r: Router<R, D>, pattern: str, tag: R) -> Router<R, D> fails { Error } {
+    let segs = compile_pattern(pattern)?
+    r.fallback_routes.push(CompiledRoute<R> { pattern: pattern.clone(), segments: segs, tag })
+    r
+}
+
+/// Pure route resolution returning `RouteMatch<R>` (matched tag + params, `405` + `Allow`, or `404`).
+pub fn Router.match_path<R: std.Copy, D>(r: Router<R, D>, method: Method, path: str) -> RouteMatch<R> {
+    let parts = split_request_path(path)
+    if r.routes.lookup(method) is .Some(list) {
+        if find_best_route<R>(list, parts) is .Some(found) {
+            let (idx, params) = found
+            return .Matched { route: list[idx].tag, params }
+        }
+    }
+    let allowed: Vec<Method> = []
+    let has_non_meta = false
+    for m in Method.all() {
+        if r.routes.lookup(m) is .Some(list) {
+            if find_best_route<R>(list, parts) is .Some(_) {
+                allowed.push(m)
+                if m != .Head && m != .Options && m != .Trace {
+                    has_non_meta = true
+                }
+            }
+        }
+    }
+    if has_non_meta {
+        let names: Vec<str> = []
+        for m in allowed { names.push(m.as_str()) }
+        return .MethodNotAllowed { allow: std.text.join(names, ", ") }
+    }
+    if find_best_route<R>(r.fallback_routes, parts) is .Some(found) {
+        let (idx, params) = found
+        return .Matched { route: r.fallback_routes[idx].tag, params }
+    }
+    .NotFound
+}
+
+/// Dispatches `req` against `r`, invoking `dispatch(route, req, ctx)` on a match and
+/// returning `405 Method Not Allowed` (with `Allow` header) or `404 Not Found` otherwise.
+pub fn Router.run<R: std.Copy, D>(
+    move r: Router<R, D>,
+    move req: Request,
+    env: Env,
+    dispatch: (R, move Request, move RouteContext<D>) -> Response fails E,
+) -> Response fails { Error, E } {
+    match r.match_path(req.method(), req.path()) {
+        .Matched { route, params } => {
+            let Router { data, .. } = move r
+            let ctx = RouteContext<D> { data, env, params }
+            dispatch(route, move req, move ctx)?
+        }
+        .MethodNotAllowed { allow } => {
+            let res = Response.error("Method Not Allowed", 405u16)?
+            let hdrs = res.headers()
+            hdrs.set("Allow", allow)?
+            res.with_headers(move hdrs)
+        }
+        .NotFound => Response.error("Not Found", 404u16)?
+    }
+}

@@ -1,0 +1,22 @@
+# Bandage static analysis configuration for workers-blood
+public_packages = ["worker_sys", "worker_wasm", "worker", "worker_codegen", "example_rpc"]
+layers = ["worker", "worker_wasm", "worker_sys"]
+
+[rules]
+new-access = "warn"
+unused-variant = "error"
+missing-suppression-reason = "warn"
+
+[duplication]
+min_tokens = 50
+min_lines = 5
+threshold = 5.0
+include_tests = false
+
+[complexity]
+max = 25
+
+[[boundary]]
+from = "worker"
+deny = ["worker_wasm"]
+reason = "SDK modules must depend only on worker_sys.Host so they remain natively testable without Wasm FFI"

@@ -1,0 +1,33 @@
+/// Unit tests for `worker_codegen` WIT parsing, identifier casing, and Blood RPC code generation.
+namespace worker_codegen
+
+test "case conversion helpers match WIT naming rules" {
+    assert to_snake_case("add-numbers") == "add_numbers"
+    assert to_pascal_case("my-calculator") == "MyCalculator"
+    assert to_camel_case("add-numbers") == "addNumbers"
+    assert to_camel_case("add") == "add"
+}
+
+test "expand_wit_source generates typed Blood RPC client matching workers-rs calculator.wit" {
+    let wit = "package rpc:calculator;\n\ninterface calculator {\n    add: func(a: u32, b: u32) -> u32;\n    greet-user: func(name: string) -> string;\n}\n"
+    let generated = expand_wit_source(wit, "calc_rpc")?
+    assert generated.contains("namespace calc_rpc")
+    assert generated.contains("pub struct CalculatorService")
+    assert generated.contains("pub fn CalculatorService.from_fetcher(move f: worker.Fetcher)")
+    assert generated.contains("pub fn CalculatorService.from_stub(move s: worker.Stub)")
+    assert generated.contains("pub fn CalculatorService.add(svc: CalculatorService, a: u32, b: u32) -> u32")
+    assert generated.contains("f.rpc_call<u32>(\"add\", args_json)?")
+    assert generated.contains("pub fn CalculatorService.greet_user(svc: CalculatorService, name: str) -> str")
+    assert generated.contains("f.rpc_call<str>(\"greetUser\", args_json)?")
+}
+
+test "parse_wit preserves line numbers and rejects unsupported types" {
+    let bad = "interface demo {\n    broken: func(x: list) -> u32;\n}\n"
+    let err_line = try {
+        let _ = parse_wit(bad)?
+        0u64
+    } catch {
+        WitError { line, .. } => line
+    }
+    assert err_line == 2u64
+}

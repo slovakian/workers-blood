@@ -1,0 +1,541 @@
+/// Stateful in-memory Cloudflare Workers simulator (`MemoryState` + `Host.Memory`)
+/// enabling zero-JS, deterministic native `blood test` runs for any Blood Worker.
+namespace worker_sys
+
+/// Recorded console entry in `MemoryState`.
+@derive(Eq, Show)
+pub struct MemoryLog {
+    pub level: u32
+    pub message: str
+}
+
+/// Rate-limiter mock bucket in `MemoryState`.
+@derive(Eq, Show)
+pub struct MemoryRateLimiter {
+    pub limit: u64
+    pub counts: Map<str, u64> = Map.new()
+}
+
+/// Recorded observability span in `MemoryState`.
+@derive(Eq, Show)
+pub struct MemorySpan {
+    pub span_id: u64
+    pub name: str
+    pub parent_id: u64 = 0u64
+    pub status: str = "unset"
+    pub status_message: str = ""
+    pub attrs: Vec<WirePair> = []
+    pub exceptions: Vec<str> = []
+    pub ended: bool = false
+}
+
+/// Complete mutable simulation state for `worker_sys.Host.Memory`.
+pub struct MemoryState {
+    pub now_ms: u64 = 1700000000000u64
+    pub signal: u32 = SIGNAL_SENTINEL
+    pub aborted_reason: Option<str> = .None
+    pub next_id: u64 = 0u64
+    pub vars: Map<str, str> = Map.new()
+    pub secrets: Map<str, str> = Map.new()
+    pub object_vars: Map<str, str> = Map.new()
+    pub version_meta: Map<str, WireVersionMeta> = Map.new()
+    pub props_json: str = "{}"
+    pub wait_until_labels: Vec<str> = []
+    pub pass_through: bool = false
+    pub logs: Vec<MemoryLog> = []
+    pub sleeps_ms: Vec<u64> = []
+    pub kv: Map<str, Map<str, MemoryKvEntry>> = Map.new()
+    pub r2: Map<str, Map<str, MemoryR2Entry>> = Map.new()
+    pub r2_multiparts: Map<str, MemoryMultipart> = Map.new()
+    pub d1: Map<str, MemoryD1Db> = Map.new()
+    pub do_namespaces: Set<str> = Set.new()
+    pub durable_objects: Map<str, MemoryDoState> = Map.new()
+    pub queues: Map<str, Vec<str>> = Map.new()
+    pub queue_acks: Vec<str> = []
+    pub queue_retries: Vec<str> = []
+    pub caches: Map<str, Map<str, WireFetchResp>> = Map.new()
+    pub fetch_mocks: Map<str, WireFetchResp> = Map.new()
+    pub recorded_fetches: Vec<WireFetchReq> = []
+    pub rpc_mocks: Map<str, str> = Map.new()
+    pub services: Set<str> = Set.new()
+    pub dispatchers: Set<str> = Set.new()
+    pub ai_bindings: Set<str> = Set.new()
+    pub ai_mocks: Map<str, str> = Map.new()
+    pub analytics_points: Vec<WireAnalyticsReq> = []
+    pub rate_limiters: Map<str, MemoryRateLimiter> = Map.new()
+    pub secret_stores: Map<str, Option<str>> = Map.new()
+    pub hyperdrives: Map<str, WireHyperdriveInfo> = Map.new()
+    pub email_bindings: Set<str> = Set.new()
+    pub sent_emails: Vec<WireEmailSendReq> = []
+    pub email_actions: Vec<WireEmailActionReq> = []
+    pub ws_sent: Vec<WireWsSendReq> = []
+    pub ws_closed: Vec<WireWsCloseReq> = []
+    pub ws_attachments: Map<str, str> = Map.new()
+    pub socket_reads: Map<str, Vec<str>> = Map.new()
+    pub socket_writes: Vec<WireSocketWriteReq> = []
+    pub socket_closed: Vec<str> = []
+    pub container_running: bool = false
+    pub container_signals: Vec<i32> = []
+    pub spans: Vec<MemorySpan> = []
+}
+
+/// Creates an empty `MemoryState` with a fixed deterministic clock.
+pub fn MemoryState.new() -> MemoryState {
+    MemoryState {}
+}
+
+/// Registers an empty KV namespace binding in `state`.
+pub fn MemoryState.add_kv(mut state: MemoryState, binding: str) {
+    state.kv.insert(binding.clone(), Map.new())
+}
+
+/// Registers an empty R2 bucket binding in `state`.
+pub fn MemoryState.add_r2(mut state: MemoryState, binding: str) {
+    state.r2.insert(binding.clone(), Map.new())
+}
+
+/// Registers an empty D1 database binding in `state`.
+pub fn MemoryState.add_d1(mut state: MemoryState, binding: str) {
+    state.d1.insert(binding.clone(), MemoryD1Db {})
+}
+
+/// Registers a Durable Object namespace binding in `state`.
+pub fn MemoryState.add_do_namespace(mut state: MemoryState, binding: str) {
+    let _ = state.do_namespaces.insert(binding.clone())
+}
+
+/// Registers an empty Queue producer binding in `state`.
+pub fn MemoryState.add_queue(mut state: MemoryState, binding: str) {
+    state.queues.insert(binding.clone(), [])
+}
+
+/// Registers a Rate Limiter binding with `limit` allowed requests per key.
+pub fn MemoryState.add_rate_limiter(mut state: MemoryState, binding: str, limit: u64) {
+    state.rate_limiters.insert(binding.clone(), MemoryRateLimiter { limit })
+}
+
+priv fn has_any_binding(state: MemoryState, name: str) -> bool {
+    state.vars.contains(name)
+        || state.secrets.contains(name)
+        || state.object_vars.contains(name)
+        || state.kv.contains(name)
+        || state.r2.contains(name)
+        || state.d1.contains(name)
+        || state.do_namespaces.contains(name)
+        || state.queues.contains(name)
+        || state.services.contains(name)
+        || state.dispatchers.contains(name)
+        || state.rate_limiters.contains(name)
+        || state.secret_stores.contains(name)
+        || state.hyperdrives.contains(name)
+        || state.email_bindings.contains(name)
+        || state.version_meta.contains(name)
+        || state.ai_bindings.contains(name)
+        || state.ai_mocks.contains(name)
+}
+
+priv fn dispatch_console_env(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op >= 100u32 && op <= 103u32 {
+        let req = decode_req<WireConsoleReq>(payload)?
+        state.logs.push(MemoryLog { level: op - 100u32, message: req.message })
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_ENV_VAR {
+        let req = decode_req<WireName>(payload)?
+        let .Some(v) = state.vars.lookup(req.name) else { fail HostError.binding_missing(req.name) }
+        return std.json.encode<WireOptStr>(WireOptStr { found: true, value: v })
+    }
+    if op == OP_ENV_SECRET {
+        let req = decode_req<WireName>(payload)?
+        let .Some(v) = state.secrets.lookup(req.name) else { fail HostError.binding_missing(req.name) }
+        return std.json.encode<WireOptStr>(WireOptStr { found: true, value: v })
+    }
+    if op == OP_ENV_OBJECT_VAR {
+        let req = decode_req<WireName>(payload)?
+        let .Some(v) = state.object_vars.lookup(req.name) else { fail HostError.binding_missing(req.name) }
+        return std.json.encode<WireOptStr>(WireOptStr { found: true, value: v })
+    }
+    if op == OP_ENV_HAS_BINDING {
+        let req = decode_req<WireName>(payload)?
+        return std.json.encode<WireBool>(WireBool { value: has_any_binding(state, req.name) })
+    }
+    if op == OP_ENV_VERSION_METADATA {
+        let req = decode_req<WireName>(payload)?
+        let .Some(meta) = state.version_meta.lookup(req.name) else { fail HostError.binding_missing(req.name) }
+        return std.json.encode<WireVersionMeta>(meta)
+    }
+    if op == OP_CTX_WAIT_UNTIL {
+        let req = decode_req<WireWaitUntilReq>(payload)?
+        state.wait_until_labels.push(req.label)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_CTX_PASS_THROUGH {
+        state.pass_through = true
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_CTX_PROPS {
+        return state.props_json.clone()
+    }
+    if op == OP_DATE_NOW {
+        return std.json.encode<WireU64>(WireU64 { value: state.now_ms })
+    }
+    let req = decode_req<WireDelayReq>(payload)?
+    state.sleeps_ms.push(req.millis)
+    state.now_ms += req.millis
+    std.json.encode<WireAck>(WireAck { ok: true })
+}
+
+priv fn dispatch_fetch(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op == OP_FETCHER_RPC {
+        let req = decode_req<WireRpcReq>(payload)?
+        let key = "${req.binding}.${req.method}"
+        let res = state.rpc_mocks.lookup(key) ?? "null"
+        return std.json.encode<WireRpcResp>(WireRpcResp { result_json: res })
+    }
+    let req = decode_req<WireFetchReq>(payload)?
+    if op == OP_FETCHER_FETCH && req.binding != "" && !state.services.contains(req.binding) {
+        fail HostError.binding_missing(req.binding)
+    }
+    if op == OP_DYNAMIC_DISPATCH_FETCH && req.binding != "" && !state.dispatchers.contains(req.binding) {
+        fail HostError.binding_missing(req.binding)
+    }
+    let key = if req.worker_name != "" {
+        "${req.binding}:${req.worker_name}:${req.url}"
+    } else if req.binding != "" {
+        "${req.binding}:${req.url}"
+    } else {
+        req.url.clone()
+    }
+    let resp = state.fetch_mocks.lookup(key)
+        ?? state.fetch_mocks.lookup(req.url)
+        ?? WireFetchResp { status: 404u16, body_b64: encode_b64(std.bytes.of_str("not mocked").view_of()), has_body: true }
+    state.recorded_fetches.push(req)
+    std.json.encode<WireFetchResp>(resp)
+}
+
+priv fn dispatch_queue_cache(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op == OP_QUEUE_SEND {
+        let req = decode_req<WireQueueSendReq>(payload)?
+        let .Some(q) = state.queues.lookup(req.binding) else { fail HostError.binding_missing(req.binding) }
+        q.push(req.body_json)
+        state.queues.insert(req.binding, move q)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_QUEUE_SEND_BATCH {
+        let req = decode_req<WireQueueBatchReq>(payload)?
+        let .Some(q) = state.queues.lookup(req.binding) else { fail HostError.binding_missing(req.binding) }
+        for m in req.messages { q.push(m.body_json.clone()) }
+        state.queues.insert(req.binding, move q)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_QUEUE_METRICS {
+        let req = decode_req<WireName>(payload)?
+        let .Some(q) = state.queues.lookup(req.name) else { fail HostError.binding_missing(req.name) }
+        let total_bytes = 0u64
+        for m in q { total_bytes += m.len() }
+        return std.json.encode<WireQueueMetricsResp>(WireQueueMetricsResp {
+            backlog_count: q.len()
+            backlog_bytes: total_bytes
+            oldest_message_timestamp_ms: if q.len() > 0u64 { state.now_ms } else { 0u64 }
+            has_oldest: q.len() > 0u64
+        })
+    }
+    if op == OP_QUEUE_ACK || op == OP_QUEUE_ACK_ALL {
+        let req = decode_req<WireQueueActionReq>(payload)?
+        state.queue_acks.push(if req.message_id != "" { req.message_id } else { "all:${req.queue}" })
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_QUEUE_RETRY || op == OP_QUEUE_RETRY_ALL {
+        let req = decode_req<WireQueueActionReq>(payload)?
+        state.queue_retries.push(if req.message_id != "" { req.message_id } else { "all:${req.queue}" })
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    let req = decode_req<WireCacheReq>(payload)?
+    let cname = if req.cache_name == "" { "default" } else { req.cache_name }
+    if op == OP_CACHE_GET {
+        let c = state.caches.lookup(cname) ?? Map.new()
+        return match c.lookup(req.key) {
+            .Some(resp) => std.json.encode<WireCacheGetResp>(WireCacheGetResp { found: true, response: resp })
+            .None => std.json.encode<WireCacheGetResp>(WireCacheGetResp { found: false })
+        }
+    }
+    if op == OP_CACHE_PUT {
+        let c = state.caches.lookup(cname) ?? Map.new()
+        c.insert(req.key, req.response)
+        state.caches.insert(cname, move c)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    let c = state.caches.lookup(cname) ?? Map.new()
+    let deleted = c.remove(req.key).is_some()
+    state.caches.insert(cname, move c)
+    std.json.encode<WireBool>(WireBool { value: deleted })
+}
+
+priv fn dispatch_ws_socket_container(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op == OP_WS_PAIR {
+        state.next_id += 1u64
+        let n = state.next_id
+        return std.json.encode<WireWsPairResp>(WireWsPairResp { client_id: "ws-client-$n", server_id: "ws-server-$n" })
+    }
+    if op == OP_WS_CONNECT {
+        let _ = decode_req<WireWsConnectReq>(payload)?
+        state.next_id += 1u64
+        return std.json.encode<WireName>(WireName { name: "ws-outbound-${state.next_id}" })
+    }
+    if op == OP_WS_ACCEPT { return std.json.encode<WireAck>(WireAck { ok: true }) }
+    if op == OP_WS_SEND {
+        state.ws_sent.push(decode_req<WireWsSendReq>(payload)?)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_WS_CLOSE {
+        state.ws_closed.push(decode_req<WireWsCloseReq>(payload)?)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_WS_SET_ATTACHMENT {
+        let req = decode_req<WireWsAttachReq>(payload)?
+        state.ws_attachments.insert(req.ws_id, req.value_json)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_WS_GET_ATTACHMENT {
+        let req = decode_req<WireWsAttachReq>(payload)?
+        return match state.ws_attachments.lookup(req.ws_id) {
+            .Some(v) => std.json.encode<WireOptStr>(WireOptStr { found: true, value: v })
+            .None => std.json.encode<WireOptStr>(WireOptStr { found: false })
+        }
+    }
+    if op == OP_SOCKET_CONNECT {
+        let _ = decode_req<WireSocketConnectReq>(payload)?
+        state.next_id += 1u64
+        return std.json.encode<WireSocketId>(WireSocketId { socket_id: "sock-${state.next_id}" })
+    }
+    if op == OP_SOCKET_READ || op == OP_UDP_RECV {
+        let req = decode_req<WireSocketReadReq>(payload)?
+        let chunks = state.socket_reads.lookup(req.socket_id) ?? []
+        if chunks.is_empty() {
+            return std.json.encode<WireSocketDataResp>(WireSocketDataResp { eof: true })
+        }
+        let first = chunks[0].clone()
+        let rest = chunks.slice(1u64, chunks.len())
+        state.socket_reads.insert(req.socket_id, move rest)
+        return std.json.encode<WireSocketDataResp>(WireSocketDataResp { data_b64: first, eof: false })
+    }
+    if op == OP_SOCKET_WRITE || op == OP_UDP_SEND {
+        state.socket_writes.push(decode_req<WireSocketWriteReq>(payload)?)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_SOCKET_CLOSE {
+        let req = decode_req<WireSocketId>(payload)?
+        state.socket_closed.push(req.socket_id)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_SOCKET_START_TLS {
+        let req = decode_req<WireSocketId>(payload)?
+        return std.json.encode<WireSocketId>(WireSocketId { socket_id: "${req.socket_id}-tls" })
+    }
+    if op == OP_CONTAINER_START {
+        state.container_running = true
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_CONTAINER_RUNNING {
+        return std.json.encode<WireBool>(WireBool { value: state.container_running })
+    }
+    if op == OP_CONTAINER_WAIT_EXIT {
+        state.container_running = false
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_CONTAINER_DESTROY {
+        state.container_running = false
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_CONTAINER_SIGNAL {
+        let req = decode_req<WireContainerReq>(payload)?
+        state.container_signals.push(req.signal)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    let req = decode_req<WireContainerReq>(payload)?
+    let resp = state.fetch_mocks.lookup(req.request.url)
+        ?? WireFetchResp { status: 200u16, body_b64: encode_b64(std.bytes.of_str("container-ok").view_of()), has_body: true }
+    std.json.encode<WireFetchResp>(resp)
+}
+
+priv fn find_span_index(spans: Vec<MemorySpan>, span_id: u64) -> Option<u64> {
+    for i in 0u64..spans.len() {
+        if spans[i].span_id == span_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dispatch_platform_spans(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op == OP_SPAN_START {
+        let req = decode_req<WireSpanStartReq>(payload)?
+        state.next_id += 1u64
+        let sid = state.next_id
+        state.spans.push(MemorySpan { span_id: sid, name: req.name, parent_id: req.parent_id })
+        return std.json.encode<WireSpanStartResp>(WireSpanStartResp {
+            span_id: sid
+            trace_id: "00000000000000000000000000000001"
+            span_hex: "000000000000000${sid}"
+            traced: true
+        })
+    }
+    if op == OP_SPAN_SET_ATTR {
+        let req = decode_req<WireSpanAttrReq>(payload)?
+        let val = if req.value_kind == "str" { req.str_value } else if req.value_kind == "int" { "${req.int_value}" } else if req.value_kind == "bool" { "${req.bool_value}" } else { "${req.float_value}" }
+        if find_span_index(state.spans, req.span_id) is .Some(i) {
+            state.spans[i].attrs.push(WirePair { key: req.key, value: val })
+        }
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_SPAN_SET_STATUS {
+        let req = decode_req<WireSpanStatusReq>(payload)?
+        if find_span_index(state.spans, req.span_id) is .Some(i) {
+            state.spans[i].status = req.status
+            state.spans[i].status_message = req.message
+        }
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_SPAN_RECORD_EXCEPTION {
+        let req = decode_req<WireSpanStatusReq>(payload)?
+        if find_span_index(state.spans, req.span_id) is .Some(i) {
+            state.spans[i].exceptions.push(req.message)
+        }
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_SPAN_UPDATE_NAME {
+        let req = decode_req<WireSpanNameReq>(payload)?
+        if find_span_index(state.spans, req.span_id) is .Some(i) {
+            state.spans[i].name = req.name
+        }
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    let req = decode_req<WireSpanEndReq>(payload)?
+    if find_span_index(state.spans, req.span_id) is .Some(i) {
+        state.spans[i].ended = true
+    }
+    std.json.encode<WireAck>(WireAck { ok: true })
+}
+
+priv fn dispatch_platform(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op == OP_AI_RUN {
+        let req = decode_req<WireAiReq>(payload)?
+        let key = "${req.binding}:${req.model}"
+        let out = state.ai_mocks.lookup(key) ?? state.ai_mocks.lookup(req.model) ?? "{\"response\":\"mock\"}"
+        return std.json.encode<WireAiResp>(WireAiResp {
+            output_json: out.clone()
+            bytes_b64: encode_b64(std.bytes.of_str(out).view_of())
+        })
+    }
+    if op == OP_ANALYTICS_WRITE {
+        state.analytics_points.push(decode_req<WireAnalyticsReq>(payload)?)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    if op == OP_RATE_LIMIT {
+        let req = decode_req<WireRateLimitReq>(payload)?
+        let .Some(rl) = state.rate_limiters.lookup(req.binding) else {
+            fail HostError.binding_missing(req.binding)
+        }
+        let used = rl.counts.lookup(req.key) ?? 0u64
+        let ok = used < rl.limit
+        if ok { rl.counts.insert(req.key, used + 1u64) }
+        state.rate_limiters.insert(req.binding, move rl)
+        return std.json.encode<WireRateLimitResp>(WireRateLimitResp { success: ok })
+    }
+    if op == OP_SECRET_STORE_GET {
+        let req = decode_req<WireName>(payload)?
+        let .Some(opt) = state.secret_stores.lookup(req.name) else {
+            fail HostError.binding_missing(req.name)
+        }
+        return match opt {
+            .Some(v) => std.json.encode<WireOptStr>(WireOptStr { found: true, value: v })
+            .None => std.json.encode<WireOptStr>(WireOptStr { found: false })
+        }
+    }
+    if op == OP_HYPERDRIVE_INFO {
+        let req = decode_req<WireName>(payload)?
+        let .Some(hd) = state.hyperdrives.lookup(req.name) else { fail HostError.binding_missing(req.name) }
+        return std.json.encode<WireHyperdriveInfo>(hd)
+    }
+    if op == OP_EMAIL_SEND {
+        let req = decode_req<WireEmailSendReq>(payload)?
+        if !state.email_bindings.contains(req.binding) { fail HostError.binding_missing(req.binding) }
+        state.sent_emails.push(req)
+        state.next_id += 1u64
+        return std.json.encode<WireEmailSendResp>(WireEmailSendResp { message_id: "msg-${state.next_id}@workers.local" })
+    }
+    if op >= OP_EMAIL_FORWARD && op <= OP_EMAIL_REJECT {
+        state.email_actions.push(decode_req<WireEmailActionReq>(payload)?)
+        return std.json.encode<WireAck>(WireAck { ok: true })
+    }
+    dispatch_platform_spans(mut state, op, payload)?
+}
+
+priv fn dispatch_memory(mut state: MemoryState, op: u32, payload: str) -> str fails { HostError } {
+    if op < 300u32 { return dispatch_console_env(mut state, op, payload)? }
+    if op < 400u32 { return dispatch_fetch(mut state, op, payload)? }
+    if op < 500u32 { return dispatch_kv(mut state, op, payload)? }
+    if op < 600u32 { return dispatch_r2(mut state, op, payload)? }
+    if op < 700u32 { return dispatch_d1(mut state, op, payload)? }
+    if op < 800u32 { return dispatch_do(mut state, op, payload)? }
+    if op < 1000u32 { return dispatch_queue_cache(mut state, op, payload)? }
+    if op < 1100u32 { return dispatch_ws_socket_container(mut state, op, payload)? }
+    dispatch_platform(mut state, op, payload)?
+}
+
+/// Shared handle to a `MemoryState` for wiring `Host.Memory` and inspecting side effects after tests.
+pub linear struct MemoryCell {
+    priv inner: std.sync.Shared<std.sync.Mutex<MemoryState>>
+}
+
+/// Wraps a `MemoryState` in a shareable `MemoryCell`.
+pub fn MemoryCell.new(move state: MemoryState) -> MemoryCell {
+    MemoryCell { inner: std.sync.Shared.new_mutex<MemoryState>(move state) }
+}
+
+/// Shares a handle to pass into `Host.Memory(...)`.
+pub fn MemoryCell.handle(cell: MemoryCell) -> std.sync.Shared<std.sync.Mutex<MemoryState>> {
+    std.sync.Shared.share<std.sync.Mutex<MemoryState>>(cell.inner)
+}
+
+/// Releases the `MemoryCell` without returning its inner state (for `defer`/`errdefer`).
+pub fn MemoryCell.close(move cell: MemoryCell) {
+    let MemoryCell { inner } = move cell
+    std.sync.Shared.release_mutex<MemoryState>(move inner)
+}
+
+/// Unwraps the final `MemoryState` after all `Host.Memory` layers have exited.
+pub fn MemoryCell.into_state(move cell: MemoryCell) -> MemoryState {
+    let MemoryCell { inner } = move cell
+    match std.sync.Shared.try_unwrap_mutex<MemoryState>(move inner) {
+        .Ok(st) => st
+        .Err(shared) => {
+            let snap = std.sync.Shared.with_mutex<MemoryState, MemoryState>(shared) { mut s => s.clone() }
+            std.sync.Shared.release_mutex<MemoryState>(move shared)
+            snap
+        }
+    }
+}
+
+priv fn release_memory_cell(move state: std.sync.Shared<std.sync.Mutex<MemoryState>>) {
+    std.sync.Shared.release_mutex<MemoryState>(move state)
+}
+
+/// Stateful in-memory layer for `worker_sys.Host` backed by a shared `MemoryState`.
+pub layer Host.Memory(move state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Host {
+    defer release_memory_cell(move state)
+
+    fn call(op: u32, payload: str) -> str fails { HostError } {
+        std.sync.Shared.with_mutex<MemoryState, str>(state) { mut s =>
+            dispatch_memory(mut s, op, payload)?
+        }
+    }
+
+    fn signal_status() -> u32 {
+        std.sync.Shared.with_mutex<MemoryState, u32>(state) { mut s => s.signal }
+    }
+
+    fn abort_isolate(reason: str) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state) { mut s =>
+            s.aborted_reason = .Some(reason.clone())
+        }
+    }
+}

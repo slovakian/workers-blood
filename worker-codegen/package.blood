@@ -1,0 +1,7 @@
+/// WIT interface parser and Blood Cloudflare Workers RPC client code generator
+/// ported from `workers-rs/worker-codegen`.
+Package {
+    name: "worker_codegen"
+    version: "0.1.0"
+    caps: []
+}

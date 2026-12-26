@@ -1,0 +1,442 @@
+/// Cloudflare R2 Object Storage bindings (`Bucket`, `R2Object`, ranges, conditionals, multipart)
+/// ported from `workers-rs/worker/src/r2/`.
+namespace worker
+
+/// Handle to a Cloudflare R2 bucket binding.
+@derive(Eq, Show)
+pub struct Bucket {
+    priv binding: str
+}
+
+/// Creates a `Bucket` handle for `binding`.
+pub fn Bucket.new(binding: str) -> Bucket {
+    Bucket { binding: binding.clone() }
+}
+
+/// HTTP metadata stored with an R2 object.
+@derive(Eq, Show)
+pub struct R2HttpMetadata {
+    pub content_type: str = ""
+    pub content_language: str = ""
+    pub content_disposition: str = ""
+    pub content_encoding: str = ""
+    pub cache_control: str = ""
+    pub cache_expiry: str = ""
+}
+
+priv fn http_meta_to_wire(move m: R2HttpMetadata) -> worker_sys.WireR2HttpMeta {
+    worker_sys.WireR2HttpMeta {
+        content_type: m.content_type
+        content_language: m.content_language
+        content_disposition: m.content_disposition
+        content_encoding: m.content_encoding
+        cache_control: m.cache_control
+        cache_expiry: m.cache_expiry
+    }
+}
+
+priv fn http_meta_from_wire(move m: worker_sys.WireR2HttpMeta) -> R2HttpMetadata {
+    R2HttpMetadata {
+        content_type: m.content_type
+        content_language: m.content_language
+        content_disposition: m.content_disposition
+        content_encoding: m.content_encoding
+        cache_control: m.cache_control
+        cache_expiry: m.cache_expiry
+    }
+}
+
+/// Optional metadata fields to include in `R2ListBuilder` results.
+@derive(Copy, Eq, Show)
+pub enum R2Include {
+    HttpMetadata
+    CustomMetadata
+}
+
+/// Byte range selector for partial R2 `get` reads.
+@derive(Copy, Eq, Show)
+pub enum R2Range {
+    OffsetWithLength { offset: u64, length: u64 }
+    OffsetToEnd { offset: u64 }
+    Prefix { length: u64 }
+    Suffix { suffix: u64 }
+}
+
+/// Conditional ETag preconditions for R2 `get` / `put`.
+@derive(Eq, Show)
+pub struct R2Conditional {
+    pub etag_matches: str = ""
+    pub etag_does_not_match: str = ""
+}
+
+/// Metadata and optional body of a stored R2 object.
+@derive(Eq, Show)
+pub struct R2Object {
+    pub key: str
+    pub version: str
+    pub size: u64
+    pub etag: str
+    pub http_etag: str
+    pub uploaded_ms: u64
+    pub http_metadata: R2HttpMetadata
+    pub custom_metadata: Map<str, str>
+    priv raw_body: Option<Vec<u8>>
+}
+
+/// Returns the raw body bytes if loaded via `Bucket.get`.
+pub fn R2Object.bytes(obj: R2Object) -> Option<Vec<u8>> { obj.raw_body.clone() }
+
+/// Decodes the R2 object's body as UTF-8 text.
+pub fn R2Object.text(obj: R2Object) -> Option<str> fails { Error } {
+    let .Some(raw) = obj.raw_body else { return .None }
+    let s = std.text.from_utf8(raw) catch {
+        std.Malformed => fail Error.Utf8 { message: "R2 object `${obj.key}` is not valid UTF-8" }
+    }
+    .Some(s)
+}
+
+priv fn r2_object_from_wire(w: worker_sys.WireR2Object) -> R2Object fails { Error } {
+    let custom: Map<str, str> = Map.new()
+    for pair in w.custom_metadata {
+        custom.insert(pair.key.clone(), pair.value.clone())
+    }
+    let body: Option<Vec<u8>> = if w.has_body {
+        let decoded = worker_sys.decode_b64(w.body_b64) catch {
+            std.Malformed => fail Error.R2 { message: "corrupt base64 in R2 object body" }
+        }
+        .Some(decoded)
+    } else {
+        .None
+    }
+    R2Object {
+        key: w.key.clone()
+        version: w.version.clone()
+        size: w.size
+        etag: w.etag.clone()
+        http_etag: w.http_etag.clone()
+        uploaded_ms: w.uploaded_ms
+        http_metadata: http_meta_from_wire(w.http_metadata.clone())
+        custom_metadata: custom
+        raw_body: body
+    }
+}
+
+/// Paginated result returned by `R2ListBuilder.execute`.
+@derive(Eq, Show)
+pub struct R2Objects {
+    pub objects: Vec<R2Object>
+    pub truncated: bool
+    pub cursor: Option<str>
+    pub delimited_prefixes: Vec<str>
+}
+
+/// Builder for R2 `get` calls supporting byte ranges and conditional ETags.
+@derive(Eq, Show)
+pub struct R2GetBuilder {
+    priv binding: str
+    priv key: str
+    priv range_opt: Option<R2Range> = .None
+    priv cond_opt: Option<R2Conditional> = .None
+}
+
+/// Builder for R2 `put` calls supporting HTTP/custom metadata and checksums.
+@derive(Eq, Show)
+pub struct R2PutBuilder {
+    priv binding: str
+    priv key: str
+    priv body_b64: str
+    priv http_meta: R2HttpMetadata = R2HttpMetadata {}
+    priv custom_meta: Vec<worker_sys.WirePair> = []
+    priv md5_hex: str = ""
+    priv sha256_hex: str = ""
+}
+
+/// Builder for R2 `list` calls.
+@derive(Eq, Show)
+pub struct R2ListBuilder {
+    priv binding: str
+    priv prefix_val: str = ""
+    priv delimiter_val: str = ""
+    priv start_after_val: str = ""
+    priv cursor_val: str = ""
+    priv limit_val: u32 = 1000u32
+    priv include_http: bool = false
+    priv include_custom: bool = false
+}
+
+/// Uploaded part receipt returned by `MultipartUpload.upload_part`.
+@derive(Eq, Show)
+pub struct UploadedPart {
+    pub part_number: u16
+    pub etag: str
+}
+
+/// Handle to an active R2 multipart upload.
+@derive(Eq, Show)
+pub struct MultipartUpload {
+    priv binding: str
+    pub key: str
+    pub upload_id: str
+}
+
+/// Retrieves metadata only (`HEAD`) for `key`.
+pub fn Bucket.head(b: Bucket, key: str) -> Option<R2Object> needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireR2GetReq, worker_sys.WireR2Object>(
+        worker_sys.OP_R2_HEAD,
+        worker_sys.WireR2GetReq { binding: b.binding.clone(), key: key.clone() },
+    )?
+    if !w.found { return .None }
+    .Some(r2_object_from_wire(w)?)
+}
+
+/// Starts a `get` query for `key`.
+pub fn Bucket.get(b: Bucket, key: str) -> R2GetBuilder {
+    R2GetBuilder { binding: b.binding.clone(), key: key.clone() }
+}
+
+/// Starts a `put` upload of raw bytes for `key`.
+pub fn Bucket.put_bytes(b: Bucket, key: str, data: [u8]) -> R2PutBuilder {
+    R2PutBuilder {
+        binding: b.binding.clone()
+        key: key.clone()
+        body_b64: worker_sys.encode_b64(data)
+    }
+}
+
+/// Starts a `put` upload of UTF-8 text for `key`.
+pub fn Bucket.put_text(b: Bucket, key: str, text: str) -> R2PutBuilder {
+    b.put_bytes(key, std.bytes.of_str(text).view_of())
+}
+
+/// Deletes a single object by `key`.
+pub fn Bucket.delete(b: Bucket, key: str) needs { worker_sys.Host } fails { Error } {
+    b.delete_multiple([key.clone()])?
+}
+
+/// Deletes multiple objects in a single batch.
+pub fn Bucket.delete_multiple(b: Bucket, move keys: Vec<str>) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireR2DeleteReq, worker_sys.WireAck>(
+        worker_sys.OP_R2_DELETE,
+        worker_sys.WireR2DeleteReq { binding: b.binding.clone(), keys },
+    )?
+}
+
+/// Starts a `list` query on `b`.
+pub fn Bucket.list(b: Bucket) -> R2ListBuilder {
+    R2ListBuilder { binding: b.binding.clone() }
+}
+
+/// Initiates a new R2 multipart upload for `key`.
+pub fn Bucket.create_multipart_upload(b: Bucket, key: str) -> MultipartUpload needs { worker_sys.Host } fails { Error } {
+    let info = host_call<worker_sys.WireR2MultipartCreateReq, worker_sys.WireR2MultipartInfo>(
+        worker_sys.OP_R2_CREATE_MULTIPART,
+        worker_sys.WireR2MultipartCreateReq { binding: b.binding.clone(), key: key.clone() },
+    )?
+    MultipartUpload { binding: b.binding.clone(), key: info.key, upload_id: info.upload_id }
+}
+
+/// Resumes an existing multipart upload by `key` and `upload_id`.
+pub fn Bucket.resume_multipart_upload(b: Bucket, key: str, upload_id: str) -> MultipartUpload {
+    MultipartUpload { binding: b.binding.clone(), key: key.clone(), upload_id: upload_id.clone() }
+}
+
+// ── Builders & MultipartUpload ──────────────────────────────────────────────
+
+/// Restricts the `get` read to a byte range.
+pub fn R2GetBuilder.range(move g: R2GetBuilder, range: R2Range) -> R2GetBuilder {
+    g.range_opt = .Some(range)
+    g
+}
+
+/// Applies ETag preconditions to `get`.
+pub fn R2GetBuilder.only_if(move g: R2GetBuilder, move cond: R2Conditional) -> R2GetBuilder {
+    g.cond_opt = .Some(cond)
+    g
+}
+
+/// Executes the R2 `get` request.
+pub fn R2GetBuilder.execute(g: R2GetBuilder) -> Option<R2Object> needs { worker_sys.Host } fails { Error } {
+    let req = worker_sys.WireR2GetReq { binding: g.binding.clone(), key: g.key.clone() }
+    if g.range_opt is .Some(r) {
+        match r {
+            .OffsetWithLength { offset, length } => {
+                req.range_kind = "offset_length"
+                req.range_offset = offset
+                req.range_length = length
+            }
+            .OffsetToEnd { offset } => {
+                req.range_kind = "offset_end"
+                req.range_offset = offset
+            }
+            .Prefix { length } => {
+                req.range_kind = "prefix"
+                req.range_length = length
+            }
+            .Suffix { suffix } => {
+                req.range_kind = "suffix"
+                req.range_suffix = suffix
+            }
+        }
+    }
+    if g.cond_opt is .Some(c) {
+        req.etag_matches = c.etag_matches.clone()
+        req.etag_does_not_match = c.etag_does_not_match.clone()
+    }
+    let w = host_call<worker_sys.WireR2GetReq, worker_sys.WireR2Object>(worker_sys.OP_R2_GET, req)?
+    if !w.found { return .None }
+    .Some(r2_object_from_wire(w)?)
+}
+
+/// Sets HTTP metadata on the uploaded object.
+pub fn R2PutBuilder.http_metadata(move p: R2PutBuilder, move meta: R2HttpMetadata) -> R2PutBuilder {
+    p.http_meta = move meta
+    p
+}
+
+/// Adds a custom metadata `(key, value)` pair on the uploaded object.
+pub fn R2PutBuilder.custom_metadata_entry(move p: R2PutBuilder, key: str, value: str) -> R2PutBuilder {
+    p.custom_meta.push(worker_sys.WirePair { key: key.clone(), value: value.clone() })
+    p
+}
+
+/// Sets an expected MD5 hex checksum for upload verification.
+pub fn R2PutBuilder.md5(move p: R2PutBuilder, hex: str) -> R2PutBuilder {
+    p.md5_hex = hex.clone()
+    p
+}
+
+/// Sets an expected SHA-256 hex checksum for upload verification.
+pub fn R2PutBuilder.sha256(move p: R2PutBuilder, hex: str) -> R2PutBuilder {
+    p.sha256_hex = hex.clone()
+    p
+}
+
+/// Executes the R2 `put` upload.
+pub fn R2PutBuilder.execute(p: R2PutBuilder) -> R2Object needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireR2PutReq, worker_sys.WireR2Object>(
+        worker_sys.OP_R2_PUT,
+        worker_sys.WireR2PutReq {
+            binding: p.binding.clone()
+            key: p.key.clone()
+            body_b64: p.body_b64.clone()
+            http_metadata: http_meta_to_wire(p.http_meta.clone())
+            custom_metadata: p.custom_meta.clone()
+            md5: p.md5_hex.clone()
+            sha256: p.sha256_hex.clone()
+        },
+    )?
+    r2_object_from_wire(w)?
+}
+
+/// Filters listed objects by key prefix.
+pub fn R2ListBuilder.prefix(move l: R2ListBuilder, prefix: str) -> R2ListBuilder {
+    l.prefix_val = prefix.clone()
+    l
+}
+
+/// Groups keys sharing a prefix up to `delimiter` into `delimited_prefixes`.
+pub fn R2ListBuilder.delimiter(move l: R2ListBuilder, delimiter: str) -> R2ListBuilder {
+    l.delimiter_val = delimiter.clone()
+    l
+}
+
+/// Lists keys lexicographically after `key`.
+pub fn R2ListBuilder.start_after(move l: R2ListBuilder, key: str) -> R2ListBuilder {
+    l.start_after_val = key.clone()
+    l
+}
+
+/// Resumes listing from a previous cursor.
+pub fn R2ListBuilder.cursor(move l: R2ListBuilder, cursor: str) -> R2ListBuilder {
+    l.cursor_val = cursor.clone()
+    l
+}
+
+/// Caps the number of listed objects.
+pub fn R2ListBuilder.limit(move l: R2ListBuilder, limit: u32) -> R2ListBuilder {
+    l.limit_val = limit
+    l
+}
+
+/// Includes the requested HTTP and/or custom metadata fields in list results.
+pub fn R2ListBuilder.include(move l: R2ListBuilder, fields: Vec<R2Include>) -> R2ListBuilder {
+    for f in fields {
+        match f {
+            .HttpMetadata => { l.include_http = true }
+            .CustomMetadata => { l.include_custom = true }
+        }
+    }
+    l
+}
+
+/// Executes the R2 `list` operation.
+pub fn R2ListBuilder.execute(l: R2ListBuilder) -> R2Objects needs { worker_sys.Host } fails { Error } {
+    let resp = host_call<worker_sys.WireR2ListReq, worker_sys.WireR2ListResp>(
+        worker_sys.OP_R2_LIST,
+        worker_sys.WireR2ListReq {
+            binding: l.binding.clone()
+            prefix: l.prefix_val.clone()
+            delimiter: l.delimiter_val.clone()
+            start_after: l.start_after_val.clone()
+            cursor: l.cursor_val.clone()
+            limit: l.limit_val
+            include_http_metadata: l.include_http
+            include_custom_metadata: l.include_custom
+        },
+    )?
+    let objs: Vec<R2Object> = []
+    for w in resp.objects {
+        objs.push(r2_object_from_wire(w)?)
+    }
+    R2Objects {
+        objects: objs
+        truncated: resp.truncated
+        cursor: if resp.cursor.is_empty() { .None } else { .Some(resp.cursor) }
+        delimited_prefixes: resp.delimited_prefixes
+    }
+}
+
+/// Uploads one numbered part (`1..=10000`) to `mp`.
+pub fn MultipartUpload.upload_part(mp: MultipartUpload, part_number: u16, data: [u8]) -> UploadedPart needs { worker_sys.Host } fails { Error } {
+    let w = host_call<worker_sys.WireR2UploadPartReq, worker_sys.WireR2UploadedPart>(
+        worker_sys.OP_R2_UPLOAD_PART,
+        worker_sys.WireR2UploadPartReq {
+            binding: mp.binding.clone()
+            key: mp.key.clone()
+            upload_id: mp.upload_id.clone()
+            part_number
+            body_b64: worker_sys.encode_b64(data)
+        },
+    )?
+    UploadedPart { part_number: w.part_number, etag: w.etag }
+}
+
+/// Completes the multipart upload from ordered `parts`.
+pub fn MultipartUpload.complete(mp: MultipartUpload, parts: Vec<UploadedPart>) -> R2Object needs { worker_sys.Host } fails { Error } {
+    let wire_parts: Vec<worker_sys.WireR2UploadedPart> = []
+    for p in parts {
+        wire_parts.push(worker_sys.WireR2UploadedPart { part_number: p.part_number, etag: p.etag.clone() })
+    }
+    let w = host_call<worker_sys.WireR2CompleteMultipartReq, worker_sys.WireR2Object>(
+        worker_sys.OP_R2_COMPLETE_MULTIPART,
+        worker_sys.WireR2CompleteMultipartReq {
+            binding: mp.binding.clone()
+            key: mp.key.clone()
+            upload_id: mp.upload_id.clone()
+            parts: wire_parts
+        },
+    )?
+    r2_object_from_wire(w)?
+}
+
+/// Aborts and cleans up an in-progress multipart upload.
+pub fn MultipartUpload.abort(mp: MultipartUpload) needs { worker_sys.Host } fails { Error } {
+    let _ = host_call<worker_sys.WireR2AbortMultipartReq, worker_sys.WireAck>(
+        worker_sys.OP_R2_ABORT_MULTIPART,
+        worker_sys.WireR2AbortMultipartReq {
+            binding: mp.binding.clone()
+            key: mp.key.clone()
+            upload_id: mp.upload_id.clone()
+        },
+    )?
+}

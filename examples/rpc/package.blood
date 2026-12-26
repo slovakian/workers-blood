@@ -1,0 +1,9 @@
+Package {
+    name: "example_rpc"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "worker" }
+        Dep { name: "worker_sys" }
+    ]
+}

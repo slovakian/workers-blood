@@ -1,0 +1,97 @@
+/// Freestanding `wasm32-unknown-unknown` imports (`WasmBridge`) and the production
+/// `worker_wasm.Host` layer implementing `worker_sys.Host`.
+namespace worker_wasm
+
+/// Initial stack-backed scratch size for fast-path synchronous host calls (4 KiB).
+priv const FAST_BUF_LEN: u64 = 4096u64
+/// Hard safety cap on a single host response payload (64 MiB).
+priv const MAX_HOST_PAYLOAD: u64 = 67108864u64
+
+/// Low-level WebAssembly imports supplied by the `worker-build` JS runtime shim under `"env"`.
+pub extern service WasmBridge {
+    fn wb_host_call(op: u32, payload: [u8], mut out: [u8]) -> i32 = "wb_host_call"
+    fn wb_host_result_len() -> u32 = "wb_host_result_len"
+    fn wb_host_read_result(mut out: [u8]) -> i32 = "wb_host_read_result"
+    fn wb_respond(kind: u32, data: [u8]) -> i32 = "wb_respond"
+    fn wb_signal_status() -> u32 = "wb_signal_status"
+    fn wb_abort_isolate(reason: [u8]) -> i32 = "wb_abort_isolate"
+}
+
+priv fn pull_stashed_utf8() -> str needs { WasmBridge } fails { worker_sys.HostError } {
+    let needed = WasmBridge.wb_host_result_len().to_u64()
+    if needed == 0u64 { return "" }
+    if needed > MAX_HOST_PAYLOAD {
+        fail worker_sys.HostError.new(.BufferOverflow, "host response exceeds 64 MiB limit")
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(needed, 0u8)
+    let got = WasmBridge.wb_host_read_result(mut buf.items.slice_mut(0u64, needed))
+    if got < 0 {
+        fail worker_sys.HostError.new(.Internal, "wb_host_read_result failed")
+    }
+    let slice = buf.slice(0u64, got.to_u64())
+    std.text.from_utf8(slice) catch {
+        std.Malformed => fail worker_sys.HostError.new(.BadEncoding, "invalid UTF-8 from host")
+    }
+}
+
+/// Production Cloudflare Workers layer over `WasmBridge`.
+pub layer Host: worker_sys.Host needs { WasmBridge } {
+    fn call(op: u32, payload: str) -> str fails { worker_sys.HostError } {
+        let req_bytes = std.bytes.of_str(payload)
+        let scratch: Vec<u8> = Vec.filled<u8>(FAST_BUF_LEN, 0u8)
+        let rc = WasmBridge.wb_host_call(op, req_bytes.view_of(), mut scratch.items.slice_mut(0u64, FAST_BUF_LEN))
+        if rc >= 0 {
+            let slice = scratch.slice(0u64, rc.to_u64())
+            return std.text.from_utf8(slice) catch {
+                std.Malformed => fail worker_sys.HostError.new(.BadEncoding, "invalid UTF-8 from host")
+            }
+        }
+        if rc == worker_sys.STATUS_SUSPEND {
+            fail worker_sys.HostError.suspended()
+        }
+        if rc == worker_sys.STATUS_BUFFER_TOO_SMALL {
+            return pull_stashed_utf8()?
+        }
+        let err_json = pull_stashed_utf8() ?? "host call failed"
+        fail worker_sys.HostError.from_wire_json(err_json)
+    }
+
+    fn signal_status() -> u32 {
+        WasmBridge.wb_signal_status()
+    }
+
+    fn abort_isolate(reason: str) {
+        let raw = std.bytes.of_str(reason)
+        let _ = WasmBridge.wb_abort_isolate(raw.view_of())
+    }
+}
+
+/// Sends the final handler payload back to the JS entrypoint shim.
+pub fn send_response(kind: u32, payload: str) -> i32 needs { WasmBridge } {
+    let raw = std.bytes.of_str(payload)
+    let _ = WasmBridge.wb_respond(kind, raw.view_of())
+    if kind == worker_sys.RESPOND_OK { worker_sys.STATUS_OK } else { worker_sys.STATUS_ERROR }
+}
+
+/// Decodes raw inbound UTF-8 bytes from the JS entrypoint shim.
+pub fn decode_input(raw: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed => .None }
+}
+
+/// Delivers a `worker_sys.DispatchOutcome` back across `WasmBridge`.
+pub fn deliver_outcome(outcome: worker_sys.DispatchOutcome) -> i32 needs { WasmBridge } {
+    match outcome {
+        .Ok { payload } => send_response(worker_sys.RESPOND_OK, payload)
+        .Err { payload } => send_response(worker_sys.RESPOND_ERROR, payload)
+        .Suspended => worker_sys.STATUS_SUSPEND
+    }
+}
+
+/// Decodes `raw`, runs `dispatch(json)`, and delivers the outcome across `WasmBridge`.
+pub fn run_export(
+    raw: [u8],
+    dispatch: (str) -> worker_sys.DispatchOutcome,
+) -> i32 needs { WasmBridge } {
+    let .Some(json) = decode_input(raw) else { return worker_sys.STATUS_ERROR }
+    deliver_outcome(dispatch(json))
+}

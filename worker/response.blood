@@ -1,0 +1,325 @@
+/// HTTP `Response`, `ResponseBody`, `ResponseBuilder`, and `EncodeBody`
+/// ported from `workers-rs/worker/src/response.rs`.
+namespace worker
+
+/// Body compression mode for outbound `Response`.
+@derive(Copy, Eq, Show)
+pub enum EncodeBody {
+    Automatic
+    Manual
+}
+
+/// Returns the Cloudflare Workers wire string for `EncodeBody`.
+pub fn EncodeBody.as_str(e: EncodeBody) -> str {
+    match e {
+        .Automatic => "automatic"
+        .Manual => "manual"
+    }
+}
+
+/// Payload held by a `Response`.
+@derive(Eq, Show)
+pub enum ResponseBody {
+    Empty
+    Bytes { data: Vec<u8> }
+}
+
+/// Builder for constructing HTTP `Response` values.
+@derive(Eq, Show)
+pub struct ResponseBuilder {
+    priv status: u16 = 200u16
+    priv hdrs: Headers = Headers.new()
+    priv encode: EncodeBody = .Automatic
+    priv cf_props: Option<CfResponseProperties> = .None
+    priv ws_id: Option<str> = .None
+}
+
+/// An HTTP response returned by a Cloudflare Worker fetch handler or received from `Fetch`.
+@derive(Eq, Show)
+pub struct Response {
+    priv body_data: ResponseBody
+    priv status: u16
+    priv hdrs: Headers
+    priv encode: EncodeBody = .Automatic
+    priv cf_props: Option<CfResponseProperties> = .None
+    priv ws_id: Option<str> = .None
+}
+
+/// Creates a new `ResponseBuilder` defaulting to status `200`.
+pub fn ResponseBuilder.new() -> ResponseBuilder {
+    ResponseBuilder {}
+}
+
+/// Sets the HTTP status code on `b`.
+pub fn ResponseBuilder.with_status(move b: ResponseBuilder, status: u16) -> ResponseBuilder {
+    b.status = status
+    b
+}
+
+/// Replaces the headers on `b`.
+pub fn ResponseBuilder.with_headers(move b: ResponseBuilder, move headers: Headers) -> ResponseBuilder {
+    b.hdrs = move headers
+    b
+}
+
+/// Sets a single header on `b`.
+pub fn ResponseBuilder.with_header(move b: ResponseBuilder, name: str, value: str) -> ResponseBuilder fails { Error } {
+    b.hdrs.set(name, value)?
+    b
+}
+
+/// Sets `EncodeBody` (`Automatic` or `Manual`) on `b`.
+pub fn ResponseBuilder.with_encode_body(move b: ResponseBuilder, encode: EncodeBody) -> ResponseBuilder {
+    b.encode = encode
+    b
+}
+
+/// Attaches custom `CfResponseProperties` to `b`.
+pub fn ResponseBuilder.with_cf(move b: ResponseBuilder, move cf: CfResponseProperties) -> ResponseBuilder {
+    b.cf_props = .Some(cf)
+    b
+}
+
+/// Attaches a WebSocket client handle ID (for 101 Switching Protocols) to `b`.
+pub fn ResponseBuilder.with_websocket_id(move b: ResponseBuilder, ws_id: str) -> ResponseBuilder {
+    b.ws_id = .Some(ws_id.clone())
+    b
+}
+
+/// Builds a `Response` with an empty body.
+pub fn ResponseBuilder.empty(move b: ResponseBuilder) -> Response {
+    Response {
+        body_data: .Empty
+        status: b.status
+        hdrs: b.hdrs
+        encode: b.encode
+        cf_props: b.cf_props
+        ws_id: b.ws_id
+    }
+}
+
+/// Builds a `Response` with a fixed byte payload.
+pub fn ResponseBuilder.fixed(move b: ResponseBuilder, move data: Vec<u8>) -> Response {
+    Response {
+        body_data: .Bytes { data }
+        status: b.status
+        hdrs: b.hdrs
+        encode: b.encode
+        cf_props: b.cf_props
+        ws_id: b.ws_id
+    }
+}
+
+/// Builds a `Response` with an explicit `ResponseBody`.
+pub fn ResponseBuilder.body(move b: ResponseBuilder, move body: ResponseBody) -> Response {
+    Response {
+        body_data: body
+        status: b.status
+        hdrs: b.hdrs
+        encode: b.encode
+        cf_props: b.cf_props
+        ws_id: b.ws_id
+    }
+}
+
+/// Returns a new `ResponseBuilder`.
+pub fn Response.builder() -> ResponseBuilder {
+    ResponseBuilder.new()
+}
+
+/// Creates a `200 OK` plaintext response (`text/plain; charset=utf-8`).
+pub fn Response.ok(body: str) -> Response fails { Error } {
+    let b = ResponseBuilder.new().with_header("content-type", "text/plain; charset=utf-8")?
+    b.fixed(std.bytes.of_str(body))
+}
+
+/// Creates a `200 OK` empty response.
+pub fn Response.empty() -> Response {
+    ResponseBuilder.new().empty()
+}
+
+/// Creates a `200 OK` HTML response (`text/html; charset=utf-8`).
+pub fn Response.from_html(html: str) -> Response fails { Error } {
+    let b = ResponseBuilder.new().with_header("content-type", "text/html; charset=utf-8")?
+    b.fixed(std.bytes.of_str(html))
+}
+
+/// Creates a `200 OK` JSON response (`application/json`) serialized via `@derive(std.Json)`.
+pub fn Response.from_json<T: std.Json>(value: T) -> Response fails { Error } {
+    let encoded = std.json.encode<T>(value)
+    let b = ResponseBuilder.new().with_header("content-type", "application/json")?
+    b.fixed(std.bytes.of_str(encoded))
+}
+
+/// Creates a `200 OK` JSON response from a pre-encoded JSON string.
+pub fn Response.from_json_str(json: str) -> Response fails { Error } {
+    let b = ResponseBuilder.new().with_header("content-type", "application/json")?
+    b.fixed(std.bytes.of_str(json))
+}
+
+/// Creates a `200 OK` binary response (`application/octet-stream`).
+pub fn Response.from_bytes(move data: Vec<u8>) -> Response fails { Error } {
+    let b = ResponseBuilder.new().with_header("content-type", "application/octet-stream")?
+    b.fixed(move data)
+}
+
+/// Creates a `200 OK` response from a `ResponseBody`.
+pub fn Response.from_body(move body: ResponseBody) -> Response {
+    ResponseBuilder.new().body(move body)
+}
+
+/// Creates a `101 Switching Protocols` response attached to a WebSocket client handle ID.
+pub fn Response.from_websocket_id(ws_id: str) -> Response {
+    ResponseBuilder.new().with_status(101u16).with_websocket_id(ws_id).empty()
+}
+
+/// Creates an error response; fails with `Error.InvalidStatus` if `status` is outside `400..=599`.
+pub fn Response.error(msg: str, status: u16) -> Response fails { Error } {
+    if status < 400u16 || status > 599u16 {
+        fail Error.InvalidStatus {
+            status
+            message: "error status codes must be in the 400-599 range"
+        }
+    }
+    ResponseBuilder.new().with_status(status).fixed(std.bytes.of_str(msg))
+}
+
+/// Creates a `302 Found` redirect response to `url`.
+pub fn Response.redirect(url: str) -> Response fails { Error } {
+    Response.redirect_with_status(url, 302u16)?
+}
+
+/// Creates a redirect response to `url`; fails with `Error.InvalidStatus` if `status` is outside `300..=399`.
+pub fn Response.redirect_with_status(url: str, status: u16) -> Response fails { Error } {
+    if status < 300u16 || status > 399u16 {
+        fail Error.InvalidStatus {
+            status
+            message: "redirect status codes must be in the 300-399 range"
+        }
+    }
+    if url.is_empty() {
+        fail Error.InvalidUrl { message: "redirect URL cannot be empty" }
+    }
+    ResponseBuilder.new().with_status(status).with_header("location", url)?.empty()
+}
+
+/// Returns the HTTP status code of `res`.
+pub fn Response.status_code(res: Response) -> u16 { res.status }
+
+/// Returns a copy of `res`'s headers.
+pub fn Response.headers(res: Response) -> Headers { res.hdrs.clone() }
+
+/// Returns a copy of `res`'s body.
+pub fn Response.body(res: Response) -> ResponseBody { res.body_data.clone() }
+
+/// Returns the `EncodeBody` setting of `res`.
+pub fn Response.encode_body(res: Response) -> EncodeBody { res.encode }
+
+/// Returns custom `CfResponseProperties`, if attached.
+pub fn Response.cf(res: Response) -> Option<CfResponseProperties> { res.cf_props.clone() }
+
+/// Returns the attached WebSocket ID, if any.
+pub fn Response.websocket_id(res: Response) -> Option<str> { res.ws_id.clone() }
+
+/// Updates `res`'s HTTP status code.
+pub fn Response.with_status(move res: Response, status: u16) -> Response {
+    res.status = status
+    res
+}
+
+/// Replaces `res`'s headers.
+pub fn Response.with_headers(move res: Response, move headers: Headers) -> Response {
+    res.hdrs = move headers
+    res
+}
+
+/// Applies a `Cors` configuration to `res`'s headers.
+pub fn Response.with_cors(move res: Response, cors: Cors) -> Response fails { Error } {
+    cors.apply_headers(mut res.hdrs)?
+    res
+}
+
+/// Sets `EncodeBody` on `res`.
+pub fn Response.with_encode_body(move res: Response, encode: EncodeBody) -> Response {
+    res.encode = encode
+    res
+}
+
+/// Attaches `CfResponseProperties` to `res`.
+pub fn Response.with_cf(move res: Response, move cf: CfResponseProperties) -> Response {
+    res.cf_props = .Some(cf)
+    res
+}
+
+/// Reads `res`'s body as raw bytes.
+pub fn Response.bytes(res: Response) -> Vec<u8> {
+    match res.body_data {
+        .Empty => []
+        .Bytes { data } => data.clone()
+    }
+}
+
+/// Reads `res`'s body as UTF-8 text.
+pub fn Response.text(res: Response) -> str fails { Error } {
+    let raw = res.bytes()
+    if raw.is_empty() { return "" }
+    std.text.from_utf8(raw) catch {
+        std.Malformed => fail Error.Utf8 { message: "response body is not valid UTF-8" }
+    }
+}
+
+/// Deserializes `res`'s body from JSON into `T`.
+pub fn Response.json<T: std.Json>(res: Response) -> T fails { Error } {
+    let s = res.text()?
+    std.json.decode<T>(s) catch {
+        std.json.Bad { .. } => fail Error.Serialization { message: "failed to parse response JSON body" }
+    }
+}
+
+/// Converts `res` into a `worker_sys.WireFetchResp`.
+pub fn Response.to_wire(res: Response) -> worker_sys.WireFetchResp {
+    let (has_body, body_b64) = match res.body_data {
+        .Empty => (false, "")
+        .Bytes { data } => (true, worker_sys.encode_b64(data.view_of()))
+    }
+    let cf_json = match res.cf_props {
+        .Some(c) => c.raw_json.clone()
+        .None => ""
+    }
+    worker_sys.WireFetchResp {
+        status: res.status
+        headers: res.hdrs.to_wire()
+        body_b64
+        has_body
+        cf_json
+        encode_body: res.encode.as_str()
+        websocket_id: res.ws_id.clone() ?? ""
+    }
+}
+
+/// Builds a `Response` from a `worker_sys.WireFetchResp`.
+pub fn Response.from_wire(wire: worker_sys.WireFetchResp) -> Response fails { Error } {
+    let body: ResponseBody = if wire.has_body {
+        let bytes = worker_sys.decode_b64(wire.body_b64) catch {
+            std.Malformed => fail Error.BadEncoding
+        }
+        .Bytes { data: bytes }
+    } else {
+        .Empty
+    }
+    let encode: EncodeBody = if wire.encode_body == "manual" { .Manual } else { .Automatic }
+    let cf_props: Option<CfResponseProperties> = if wire.cf_json.is_empty() {
+        .None
+    } else {
+        .Some(CfResponseProperties { raw_json: wire.cf_json.clone() })
+    }
+    let ws_id: Option<str> = if wire.websocket_id.is_empty() { .None } else { .Some(wire.websocket_id.clone()) }
+    Response {
+        body_data: body
+        status: wire.status
+        hdrs: Headers.from_wire(wire.headers)
+        encode
+        cf_props
+        ws_id
+    }
+}
