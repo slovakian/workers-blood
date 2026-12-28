@@ -1,5 +1,6 @@
 .blood/
 .blood-anything/
+.upstream/
 build/
 dist/
 target/

@@ -1,0 +1,14 @@
+{
+  "upstream": {
+    "repo": "cloudflare/workers-rs",
+    "url": "https://github.com/cloudflare/workers-rs.git",
+    "branch": "main"
+  },
+  "pinned_commit": "9ccf53969bf3a1724705e8a6f0a879a18440f9a9",
+  "pinned_date": null,
+  "pinned_note": "Initial workers-blood port baseline",
+  "ref_dir": ".upstream/workers-rs",
+  "last_synced_at": null,
+  "ported_ahead": [],
+  "deferred": []
+}

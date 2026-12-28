@@ -1,11 +1,11 @@
 # Spec Conformance Matrix (`workers-rs` -> `workers-blood`)
 
-Baseline reference: [`cloudflare/workers-rs`](https://github.com/cloudflare/workers-rs) commit `9ccf53969bf3a1724705e8a6f0a879a18440f9a9`.
+Baseline reference: [`cloudflare/workers-rs`](https://github.com/cloudflare/workers-rs) commit `9ccf53969bf3a1724705e8a6f0a879a18440f9a9` (tracked in [`UPSTREAM.json`](UPSTREAM.json)).
 
 ## Status Legend
 
 - **Implemented**: Feature-complete Blood port verified by native `blood test` (`Host.Memory`), real Wasm E2E (`test/e2e/worker.test.mjs`), and/or `blood-anything` differential checks.
-- **Idiomatic Blood Replacement**: Rust-specific mechanism replaced by a native Blood `0.0.23` design with equivalent Worker capabilities.
+- **Idiomatic Blood Replacement**: Rust-specific mechanism replaced by a native Blood design with equivalent Worker capabilities.
 - **Out of Scope (Rust-only)**: Rust-ecosystem-only crate or target that does not apply to freestanding Blood Wasm.
 
 ## Workspace Crates

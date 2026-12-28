@@ -54,3 +54,7 @@ Keep commits focused per package or vertical slice. Before opening a pull reques
 1. Ensure `blood check`, `blood lint`, `blood test`, `bandage --fail-on warn`, and Wasm E2E tests all pass.
 2. Update `SPEC-CONFORMANCE.md` when adding or changing Workers runtime bindings.
 3. Run `bandage audit --base origin/main --fail-on warn` to verify no dead code, unused exports, or unexpected manifest capability changes were introduced.
+
+## Upstream sync
+
+Use the [`upstream-sync`](.agents/skills/upstream-sync/SKILL.md) skill when syncing recent changes from `cloudflare/workers-rs`, auditing drift since [`UPSTREAM.json`](UPSTREAM.json), cherry-picking an upstream commit or PR, or revisiting deferred items. Follow [`docs/PORTING.md`](docs/PORTING.md) for Rust-to-Blood vertical-slice rules and `Upstream-Commit:` provenance trailers.
