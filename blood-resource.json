@@ -1,0 +1,82 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.1.0.schema.json",
+  "specVersion": "1.1.0",
+  "name": "workers-blood",
+  "version": "0.1.0",
+  "kind": "package",
+  "summary": "Cloudflare Workers SDK, WIT RPC code generator, and Wasm build CLI rewritten from workers-rs in Blood.",
+  "url": "https://github.com/slovakian/workers-blood",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/slovakian/workers-blood"
+  },
+  "documentation": "https://github.com/slovakian/workers-blood/blob/main/SPEC-CONFORMANCE.md",
+  "license": "Apache-2.0",
+  "blood": {
+    "minVersion": "0.0.23",
+    "testedVersions": [
+      "0.0.23"
+    ],
+    "notes": "Workspace ships five packages (worker_sys, worker_wasm, worker, worker_codegen, worker_build) tested natively with Host.Memory and compiled to freestanding wasm32-unknown-unknown."
+  },
+  "platforms": [
+    "wasm",
+    "linux",
+    "macos"
+  ],
+  "maturity": "alpha",
+  "topics": [
+    "cloudflare-workers",
+    "wasm",
+    "http",
+    "router",
+    "wit",
+    "rpc",
+    "sdk"
+  ],
+  "maintainers": [
+    {
+      "github": "slovakian"
+    }
+  ],
+  "usage": {
+    "summary": "Add worker (and worker_wasm for Wasm targets) from GitHub tags or clone the workspace to run native Host.Memory tests and compile wasm32-unknown-unknown Workers with worker-build.",
+    "commands": [
+      {
+        "label": "Add worker SDK package",
+        "command": "blood pkg add github:slovakian/workers-blood@v0.1.0 --path worker"
+      },
+      {
+        "label": "Run native tests",
+        "command": "blood test"
+      },
+      {
+        "label": "Build worker-build CLI",
+        "command": "blood build worker_build.main --release -o build/worker-build"
+      },
+      {
+        "label": "Compile example Worker to Wasm",
+        "command": "./build/worker-build examples/hello-world"
+      }
+    ]
+  },
+  "safety": {
+    "notes": [
+      "Blood is pre-alpha and DigestStream uses unaudited std.crypto primitives; do not rely on it as audited production cryptography.",
+      "worker_sys, worker, and worker_codegen declare caps: [] and zero FFI; all wasm32 imports are isolated to worker_wasm.",
+      "Live Cloudflare edge deployment has not been tested from CI; end-to-end tests execute the compiled .wasm modules and generated shims under Bun."
+    ]
+  },
+  "links": [
+    {
+      "label": "Spec conformance matrix",
+      "url": "https://github.com/slovakian/workers-blood/blob/main/SPEC-CONFORMANCE.md",
+      "kind": "documentation"
+    },
+    {
+      "label": "v0.1.0 tag",
+      "url": "https://github.com/slovakian/workers-blood/releases/tag/v0.1.0",
+      "kind": "release"
+    }
+  ]
+}
