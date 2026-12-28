@@ -249,6 +249,37 @@ priv fn handle_r2_head_or_get(state: MemoryState, payload: str, with_body: bool)
     std.json.encode<WireR2Object>(wire)
 }
 
+/// Non-cryptographic deterministic 64-hex fingerprint for in-memory test ETags and DO IDs.
+@overflow(wrap)
+priv fn sim_mix_lane(seed: u64, bytes: [u8]) -> u64 {
+    let h = seed
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h ^= h >> 33u64
+    h *= 18397679294719823053u64
+    h ^= h >> 33u64
+    h
+}
+
+priv fn push_u64_hex(mut out: std.bytes.Bytes, v: u64) {
+    let hex = "0123456789abcdef"
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift) & 15u64
+        out.push_byte(hex.byte(nib))
+    }
+}
+
+priv fn sim_hex_id(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    push_u64_hex(mut out, sim_mix_lane(14695981039346656037u64, bytes))
+    push_u64_hex(mut out, sim_mix_lane(11400714819323198485u64, bytes))
+    push_u64_hex(mut out, sim_mix_lane(14029467366897019727u64, bytes))
+    push_u64_hex(mut out, sim_mix_lane(1609587929392839161u64, bytes))
+    out.to_str() catch { std.Malformed => "0" }
+}
+
 priv fn handle_r2_put(mut state: MemoryState, payload: str) -> str fails { HostError } {
     let req = decode_req<WireR2PutReq>(payload)?
     let .Some(bucket) = state.r2.lookup(req.binding) else {
@@ -257,8 +288,7 @@ priv fn handle_r2_put(mut state: MemoryState, payload: str) -> str fails { HostE
     let raw = decode_b64(req.body_b64) catch {
         std.Malformed => fail HostError.new(.BadEncoding, "invalid base64 in R2 put")
     }
-    let digest = std.crypto.sha256(raw.view_of())
-    let etag = std.enc.hex_32(digest)
+    let etag = sim_hex_id(raw.view_of())
     let entry = MemoryR2Entry {
         key: req.key.clone()
         body_b64: req.body_b64
@@ -376,7 +406,7 @@ priv fn handle_r2_multipart(mut state: MemoryState, op: u32, payload: str) -> st
         let raw = decode_b64(req.body_b64) catch {
             std.Malformed => fail HostError.new(.BadEncoding, "invalid base64 in upload part")
         }
-        let etag = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+        let etag = sim_hex_id(raw.view_of())
         mp.parts.insert(req.part_number, req.body_b64)
         state.r2_multiparts.insert(req.upload_id, move mp)
         return std.json.encode<WireR2UploadedPart>(WireR2UploadedPart { part_number: req.part_number, etag })
@@ -613,8 +643,7 @@ priv fn dispatch_do(mut state: MemoryState, op: u32, payload: str) -> str fails 
     if op == OP_DO_ID_FROM_NAME {
         let req = decode_req<WireDoIdReq>(payload)?
         if !state.do_namespaces.contains(req.binding) { fail HostError.binding_missing(req.binding) }
-        let digest = std.crypto.sha256(std.bytes.of_str("${req.binding}:${req.value}").view_of())
-        let hex = std.enc.hex_32(digest)
+        let hex = sim_hex_id(std.bytes.of_str("${req.binding}:${req.value}").view_of())
         return std.json.encode<WireDoIdResp>(WireDoIdResp { id: hex, name: req.value, has_name: true })
     }
     if op == OP_DO_ID_FROM_STRING {
@@ -626,8 +655,8 @@ priv fn dispatch_do(mut state: MemoryState, op: u32, payload: str) -> str fails 
         let req = decode_req<WireDoIdReq>(payload)?
         if !state.do_namespaces.contains(req.binding) { fail HostError.binding_missing(req.binding) }
         state.next_id += 1u64
-        let digest = std.crypto.sha256(std.bytes.of_str("unique:${req.binding}:${req.jurisdiction}:${state.next_id}").view_of())
-        return std.json.encode<WireDoIdResp>(WireDoIdResp { id: std.enc.hex_32(digest), has_name: false })
+        let hex = sim_hex_id(std.bytes.of_str("unique:${req.binding}:${req.jurisdiction}:${state.next_id}").view_of())
+        return std.json.encode<WireDoIdResp>(WireDoIdResp { id: hex, has_name: false })
     }
     if op == OP_DO_STUB_FETCH {
         let req = decode_req<WireDoStubFetchReq>(payload)?

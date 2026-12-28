@@ -2,6 +2,6 @@
 /// ported from `workers-rs/worker-codegen`.
 Package {
     name: "worker_codegen"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: []
 }

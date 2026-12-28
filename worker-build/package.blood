@@ -3,7 +3,8 @@
 /// and generates Cloudflare Workers ESM shims (`build/index.js` + `build/index_bg.js`).
 Package {
     name: "worker_build"
-    version: "0.1.0"
+    version: "0.1.1"
+    caps: [.Fs, .Env, .Process, .Stdio]
     entry: "worker_build.main"
     deps: [Dep { name: "worker_codegen" }]
 }

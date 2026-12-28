@@ -5,7 +5,7 @@
 /// on macOS/Linux/Windows without Wasm linker flags.
 Package {
     name: "worker_wasm"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: []
     deps: [Dep { name: "worker_sys" }]
     ffi: Ffi {

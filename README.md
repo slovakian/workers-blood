@@ -1,6 +1,6 @@
 # workers-blood
 
-Cloudflare Workers SDK, WIT RPC code generator, and Wasm build toolchain rewritten from [`cloudflare/workers-rs`](https://github.com/cloudflare/workers-rs) (commit `9ccf5396`) in the [Blood](https://github.com/anomalyco/blood) programming language (`0.0.23`).
+Cloudflare Workers SDK, WIT RPC code generator, and Wasm build toolchain rewritten from [`cloudflare/workers-rs`](https://github.com/cloudflare/workers-rs) (commit `9ccf5396`) in the [Blood](https://github.com/anomalyco/blood) programming language (`0.0.25`).
 
 `workers-blood` compiles Blood Workers to compact freestanding `wasm32-unknown-unknown` modules (~173–520 KiB) with zero `unsafe`, explicit capability/service boundaries, and zero-JS deterministic native testing via `blood test`.
 
@@ -36,7 +36,7 @@ flowchart LR
 
 ### Prerequisites
 
-- **Blood `0.0.23`** ([`anomalyco/blood`](https://github.com/anomalyco/blood))
+- **Blood `0.0.25`** ([`anomalyco/blood`](https://github.com/anomalyco/blood))
 - **LLVM `clang` + `wasm-ld`** with `wasm32` target support (on macOS: `brew install llvm lld`, then set `BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang` and `BLOOD_WASM_LD=/opt/homebrew/opt/lld/bin/wasm-ld`)
 - **Bun** (for running `test/e2e/worker.test.mjs`)
 
@@ -110,14 +110,14 @@ test "KV put and get without JS or wrangler" {
 
 This repository was developed and verified with:
 
-- **Blood `0.0.23` Compiler Gates**:
+- **Blood `0.0.25` Compiler Gates**:
   - `blood check` -> `ok: check`
   - `blood lint` -> `ok: 0 lint findings`
   - `blood test` -> **25/25 tests passed** (0 failed, 0 skipped, 0 refused), including VM property testing (`std.Tape`) and generated WIT RPC client tests.
 - **Real WebAssembly E2E (`test/e2e/worker.test.mjs`)**:
   - Compiled Wasm sizes: `example_hello_world` (173 KiB), `example_kv` (202 KiB), `example_router` (214 KiB), `example_durable_counter` (245 KiB), `worker_sandbox` (520 KiB).
   - `bun test test/e2e/worker.test.mjs` -> **5/5 suites, 52 assertions passed** exercising real compiled `.wasm` modules and generated JS shims across Router, CORS, DigestStream, Signal, KV, R2, D1, Durable Objects + alarms, Cache, Fetch subrequest, Rate Limiter, Secrets/Vars, Queues producer/consumer, Cron `scheduled`, and Error 500 handling.
-- **[`blood-anything`](https://github.com/cmdr-chara/blood-anything) Differential Verification** (Rust `workers-rs` reference adapters vs compiled Blood `0.0.23` adapters):
+- **[`blood-anything`](https://github.com/cmdr-chara/blood-anything) Differential Verification** (Rust `workers-rs` reference adapters vs compiled Blood `0.0.25` adapters):
   - **4 declared units** (`producers`, `router`, `cors_headers`, `wit_codegen`), **24 recorded cases**, **400 differential fuzz samples** (`--seed 13 --count 100` each), **46 unseen gate inputs** (32 fuzzed + 14 structured holdouts) -> **`GATE PASS`**.
   - Differential fuzzing caught and minimized a genuine wildcard empty-segment edge case (`GET /files/` against `/files/*path`), which was fixed in [`worker/router.blood`](worker/router.blood) and covered by a regression test.
   - Process-level benchmark (`ba.py bench --runs 20`): Blood native binaries matched `rustc -O` within **0.97×–1.055×** (~2.0–2.2 ms including process startup).

@@ -3,7 +3,7 @@
 /// Cloudflare Workers ESM artifacts (`build/index.js`, `build/index_bg.js`, `build/index_bg.wasm`).
 namespace worker_build
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 /// Parsed CLI command for `worker-build` (Casket pattern: validate before effects).
 @derive(Eq, Show)

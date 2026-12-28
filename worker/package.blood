@@ -4,7 +4,7 @@
 /// binding test runs natively with `blood test` and compiles to `wasm32-unknown-unknown`.
 Package {
     name: "worker"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: []
     deps: [Dep { name: "worker_sys" }]
 }

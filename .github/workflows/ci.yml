@@ -27,14 +27,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Install Blood 0.0.23
+      - name: Install Blood 0.0.25
         run: |
           set -eu
-          ver="0.0.23"
+          ver="0.0.25"
           archive="blood-${ver}-${{ matrix.host }}.tar.gz"
           base="https://github.com/anomalyco/blood/releases/download/v${ver}"
           tmp=$(mktemp -d)
@@ -60,7 +61,7 @@ jobs:
           echo "BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang" >> "$GITHUB_ENV"
           echo "BLOOD_WASM_LD=/opt/homebrew/opt/lld/bin/wasm-ld" >> "$GITHUB_ENV"
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
 
       - name: Blood check, lint, and native tests
         run: |
@@ -93,6 +94,6 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           git clone --depth 1 https://github.com/anveld-dev/bandage.git /tmp/bandage
-          (cd /tmp/bandage && blood build -o /tmp/bandage-bin)
+          (cd /tmp/bandage && blood pkg fetch && blood build -o /tmp/bandage-bin)
           /tmp/bandage-bin --fail-on warn
           /tmp/bandage-bin complexity
