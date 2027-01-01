@@ -2,7 +2,7 @@
 
 ## Pre-Alpha Status & Cryptography Notice
 
-`workers-blood` targets the pre-alpha [Blood](https://github.com/anomalyco/blood) programming language (`0.0.25`). Per upstream Blood guidance, `std.crypto` primitives (used by `worker.DigestStream` for SHA-1/SHA-256/SHA-384/SHA-512) are unaudited and should not be relied upon as audited production cryptography.
+`workers-blood` targets the pre-alpha [Blood](https://github.com/anomalyco/blood) programming language (`0.0.30`). Per upstream Blood guidance, `std.crypto` primitives (used by `worker.DigestStream` for SHA-1/SHA-256/SHA-384/SHA-512) are unaudited and should not be relied upon as audited production cryptography.
 
 ## Capability & FFI Isolation
 

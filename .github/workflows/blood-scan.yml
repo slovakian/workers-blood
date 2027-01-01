@@ -13,10 +13,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: hashgraph-online/blood-scanner@2626762042ed1f29323592bb25eb18319a2b4b20 # action-v0.12.2
+      - uses: hashgraph-online/blood-scanner@6f880f514172ffc21c5c8cc2c83796ac50f5627b # action-v0.20.1
         with:
           plugin_dir: .
           min_score: 0

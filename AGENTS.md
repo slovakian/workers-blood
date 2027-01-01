@@ -1,10 +1,10 @@
 # workers-blood
 
-Cloudflare Workers SDK, WIT code generator, and Wasm build CLI rewritten from `cloudflare/workers-rs` in Blood `0.0.25`.
+Cloudflare Workers SDK, WIT code generator, and Wasm build CLI rewritten from `cloudflare/workers-rs` in Blood `0.0.30`.
 
 ## Setup and build
 
-Install Blood `0.0.25` (and Homebrew `llvm` + `lld` on macOS for `wasm32-unknown-unknown` linking). Run workspace checks and builds from the repository root:
+Install Blood `0.0.30` (and Homebrew `llvm` + `lld` on macOS for `wasm32-unknown-unknown` linking). Run workspace checks and builds from the repository root:
 
 ```sh
 blood check

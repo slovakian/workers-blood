@@ -13,9 +13,9 @@
   "documentation": "https://github.com/slovakian/workers-blood/blob/main/SPEC-CONFORMANCE.md",
   "license": "Apache-2.0",
   "blood": {
-    "minVersion": "0.0.25",
+    "minVersion": "0.0.30",
     "testedVersions": [
-      "0.0.25"
+      "0.0.30"
     ],
     "notes": "Workspace ships five packages (worker_sys, worker_wasm, worker, worker_codegen, worker_build) tested natively with Host.Memory and compiled to freestanding wasm32-unknown-unknown."
   },

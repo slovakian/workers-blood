@@ -1,8 +1,8 @@
 # workers-blood
 
-Cloudflare Workers SDK, WIT RPC code generator, and Wasm build toolchain rewritten from [`cloudflare/workers-rs`](https://github.com/cloudflare/workers-rs) (commit `9ccf5396`) in the [Blood](https://github.com/anomalyco/blood) programming language (`0.0.25`).
+Cloudflare Workers SDK, WIT RPC code generator, and Wasm build toolchain rewritten from [`cloudflare/workers-rs`](https://github.com/cloudflare/workers-rs) (commit `9ccf5396`) in the [Blood](https://github.com/anomalyco/blood) programming language (`0.0.30`).
 
-`workers-blood` compiles Blood Workers to compact freestanding `wasm32-unknown-unknown` modules (~173–520 KiB) with zero `unsafe`, explicit capability/service boundaries, and zero-JS deterministic native testing via `blood test`.
+`workers-blood` compiles Blood Workers to compact freestanding `wasm32-unknown-unknown` modules (~161–415 KiB) with zero `unsafe`, explicit capability/service boundaries, and zero-JS deterministic native testing via `blood test`.
 
 ## Architecture
 
@@ -36,7 +36,7 @@ flowchart LR
 
 ### Prerequisites
 
-- **Blood `0.0.25`** ([`anomalyco/blood`](https://github.com/anomalyco/blood))
+- **Blood `0.0.30`** ([`anomalyco/blood`](https://github.com/anomalyco/blood))
 - **LLVM `clang` + `wasm-ld`** with `wasm32` target support (on macOS: `brew install llvm lld`, then set `BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang` and `BLOOD_WASM_LD=/opt/homebrew/opt/lld/bin/wasm-ld`)
 - **Bun** (for running `test/e2e/worker.test.mjs`)
 
@@ -110,12 +110,12 @@ test "KV put and get without JS or wrangler" {
 
 This repository was developed and verified with:
 
-- **Blood `0.0.25` Compiler Gates**:
+- **Blood `0.0.30` Compiler Gates**:
   - `blood check` -> `ok: check`
   - `blood lint` -> `ok: 0 lint findings`
-  - `blood test` -> **25/25 tests passed** (0 failed, 0 skipped, 0 refused), including VM property testing (`std.Tape`) and generated WIT RPC client tests.
+  - `blood test` -> **26/26 tests passed** (0 failed, 0 skipped, 0 refused), including VM property testing (`std.Tape`) and generated WIT RPC client tests.
 - **Real WebAssembly E2E (`test/e2e/worker.test.mjs`)**:
-  - Compiled Wasm sizes: `example_hello_world` (173 KiB), `example_kv` (202 KiB), `example_router` (214 KiB), `example_durable_counter` (245 KiB), `worker_sandbox` (520 KiB).
+  - Compiled Wasm sizes: `example_hello_world` (161 KiB), `example_kv` (198 KiB), `example_router` (203 KiB), `example_durable_counter` (241 KiB), `worker_sandbox` (415 KiB).
   - `bun test test/e2e/worker.test.mjs` -> **5/5 suites, 52 assertions passed** exercising real compiled `.wasm` modules and generated JS shims across Router, CORS, DigestStream, Signal, KV, R2, D1, Durable Objects + alarms, Cache, Fetch subrequest, Rate Limiter, Secrets/Vars, Queues producer/consumer, Cron `scheduled`, and Error 500 handling.
 - **[`blood-anything`](https://github.com/cmdr-chara/blood-anything) Differential Verification** (Rust `workers-rs` reference adapters vs compiled Blood `0.0.25` adapters):
   - **4 declared units** (`producers`, `router`, `cors_headers`, `wit_codegen`), **24 recorded cases**, **400 differential fuzz samples** (`--seed 13 --count 100` each), **46 unseen gate inputs** (32 fuzzed + 14 structured holdouts) -> **`GATE PASS`**.
@@ -125,8 +125,7 @@ This repository was developed and verified with:
   - `bandage --fail-on warn` -> **0 errors, 0 warnings, 0.0% duplicated** across 60 files.
   - `bandage complexity` -> **0 functions over complexity limit 25**.
 - **[`blood-mcp`](https://github.com/AndreaGriffiths11/blood-mcp) Verification**:
-  - `check_agents_md` -> **100/100** (`AGENTS.md`, 56 lines, 5 headings, 0 findings).
-  - `blood_check` -> `ok`; `blood_test` -> 25/25 passed via JSON-RPC stdio.
+  - `check_agents_md` -> **100/100** (`AGENTS.md`, 60 lines, 6 headings, 0 findings).
 
 ## Conformance & Scope Limits
 

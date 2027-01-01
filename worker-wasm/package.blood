@@ -10,6 +10,8 @@ Package {
     deps: [Dep { name: "worker_sys" }]
     ffi: Ffi {
         symbols: ["wb_*"]
-        common: Link { ld_flags: ["--allow-undefined"] }
+        links: [
+            Link { ld_flags: ["--allow-undefined"] }
+        ]
     }
 }

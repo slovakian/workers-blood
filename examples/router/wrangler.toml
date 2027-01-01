@@ -1,6 +1,6 @@
 name = "router-blood"
 main = "build/index.js"
-compatibility_date = "2025-09-23"
+compatibility_date = "2026-12-24"
 
 [build]
 command = "../../build/worker-build --release"
