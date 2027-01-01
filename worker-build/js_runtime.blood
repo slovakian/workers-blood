@@ -32,7 +32,12 @@ function b64Decode(str) {
 
 function decodeTrap(exports) {
   if (!exports || typeof exports.__blood_last_trap_ptr !== "function" || !exports.memory) return null;
-  const ptr = exports.__blood_last_trap_ptr() >>> 0;
+  let ptr;
+  try {
+    ptr = exports.__blood_last_trap_ptr() >>> 0;
+  } catch {
+    return null;
+  }
   const buf = exports.memory.buffer;
   if (!ptr || ptr + 16 > buf.byteLength) return null;
   const view = new DataView(buf, ptr, 16);
@@ -537,14 +542,19 @@ export function createWorkerRuntime(wasmSource) {
       if (inputBytes.length > 0) new Uint8Array(e.memory.buffer, inPtr, inputBytes.length).set(inputBytes);
       active = state;
       let rc;
+      let trapped = false;
       try {
         rc = fn(inPtr, inputBytes.length);
       } catch (err) {
+        trapped = true;
         active = null;
+        instancePromise = null;
         throw formatTrap(e, err);
       } finally {
         active = null;
-        e.blood_free(inPtr, Math.max(inputBytes.length, 1));
+        if (!trapped) {
+          e.blood_free(inPtr, Math.max(inputBytes.length, 1));
+        }
       }
 
       if (rc === STATUS_SUSPEND && state.pending) {

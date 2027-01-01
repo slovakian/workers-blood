@@ -88,3 +88,10 @@ test "parse_cli_args handles build, out-dir, dev, release, and codegen subcomman
     let c3 = parse_cli_args(["codegen", "--input", "calc.wit", "--output", "calc.blood", "--namespace", "calc"])?
     assert c3 == .Codegen { input_path: "calc.wit", output_path: "calc.blood", ns: "calc" }
 }
+
+test "generate_index_bg_js retires instance and skips blood_free after wasm32 traps" {
+    let bg = generate_index_bg_js("index_bg.wasm")
+    assert bg.contains("let trapped = false;")
+    assert bg.contains("instancePromise = null;")
+    assert bg.contains("if (!trapped) {")
+}
